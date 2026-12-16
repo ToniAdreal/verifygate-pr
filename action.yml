@@ -55,7 +55,7 @@ runs:
       shell: bash
       run: |
         set +e
-        python3 -m verifygate run --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" --mode judge --out evidence-record.json
+        python3 -m verifygate run --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" --mode judge --out "${{ runner.temp }}/evidence-record.json"
         echo "exit_code=$?" >> "$GITHUB_OUTPUT"
         set -e
 
@@ -63,14 +63,14 @@ runs:
       id: summarize
       shell: bash
       run: |
-        python3 -m verifygate verify --record evidence-record.json --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" > verify-output.txt 2>&1 || true
-        python3 "${{ github.action_path }}/scripts/summarize.py" evidence-record.json verify-output.txt
+        python3 -m verifygate verify --record "${{ runner.temp }}/evidence-record.json" --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" > "${{ runner.temp }}/verify-output.txt" 2>&1 || true
+        python3 "${{ github.action_path }}/scripts/summarize.py" "${{ runner.temp }}/evidence-record.json" "${{ runner.temp }}/verify-output.txt"
 
     - name: Upload evidence record
       uses: actions/upload-artifact@v4
       with:
         name: verifygate-evidence
-        path: evidence-record.json
+        path: ${{ runner.temp }}/evidence-record.json
 
     - name: Publish evidence to gh-pages
       if: inputs.publish-evidence == 'true'
@@ -79,8 +79,8 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         python3 "${{ github.action_path }}/scripts/publish_evidence.py" \
-          --record evidence-record.json \
-          --verify-output verify-output.txt \
+          --record "${{ runner.temp }}/evidence-record.json" \
+          --verify-output "${{ runner.temp }}/verify-output.txt" \
           --viewer-dir "${{ github.action_path }}/docs" \
           --repo "${{ github.repository }}" \
           --pr "${{ github.event.pull_request.number }}" \
