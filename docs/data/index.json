@@ -1,0 +1,52 @@
+{
+ "records": [
+  {
+   "record_hash": "b5b922277102b96d8542e9cf780aa53abc1c9bb9c80b1b725e81213f008daa38",
+   "created_at": "2026-12-16T07:18:02.905441+00:00",
+   "verdict": "FAIL",
+   "integrity": "INTACT",
+   "spec_name": "stringtools-slugify-fix",
+   "checks": 2,
+   "repo": "ToniAdreal/verifygate",
+   "pr": "",
+   "commit": "",
+   "source": "VerifyGate sample run (samples/failing)"
+  },
+  {
+   "record_hash": "8432db9525685e11000a8748c6a6569a4390218284db3991244e568a590ab790",
+   "created_at": "2026-12-16T07:17:52.526458+00:00",
+   "verdict": "PASS",
+   "integrity": "INTACT",
+   "spec_name": "cart-total-tax-fix",
+   "checks": 2,
+   "repo": "ToniAdreal/verifygate",
+   "pr": "",
+   "commit": "",
+   "source": "VerifyGate sample run (samples-js/passing)"
+  },
+  {
+   "record_hash": "f6a69eefc53161b124d3325ef23c48097a134e9290779e45aa23be8f75c42d03",
+   "created_at": "2026-12-16T06:30:49.976447+00:00",
+   "verdict": "FAIL",
+   "integrity": "INTACT",
+   "spec_name": "stringtools-slugify-fix",
+   "checks": 2,
+   "repo": "ToniAdreal/verifygate",
+   "pr": "",
+   "commit": "",
+   "source": "Nosana experiment, qwen2.5:7b repair loop (attempt 0)"
+  },
+  {
+   "record_hash": "91bec39aaa5fb79f86b3c776b37e0f3fad9286b5763147d9220ab8708190c9ff",
+   "created_at": "2026-12-16T06:30:05.189916+00:00",
+   "verdict": "FAIL",
+   "integrity": "INTACT",
+   "spec_name": "cart-total-tax-fix",
+   "checks": 2,
+   "repo": "ToniAdreal/verifygate",
+   "pr": "",
+   "commit": "",
+   "source": "Nosana experiment, qwen2.5:7b repair loop (attempt 0)"
+  }
+ ]
+}

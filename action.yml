@@ -1,0 +1,92 @@
+name: "VerifyGate PR"
+description: "Deterministic acceptance checks on every pull request, with hash-chained, replayable evidence. The LLM never decides the verdict."
+author: "Toni Adreal"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  spec:
+    description: "Path to the VerifyGate spec JSON (checks to run)."
+    required: false
+    default: ".verifygate/spec.json"
+  candidate:
+    description: "Path to the candidate tree the checks run against."
+    required: false
+    default: "."
+  python-version:
+    description: "Python version used to run VerifyGate."
+    required: false
+    default: "3.12"
+  fail-on-fail:
+    description: "Fail the job when the verdict is FAIL (makes this usable as a required check)."
+    required: false
+    default: "true"
+  publish-evidence:
+    description: "Publish the evidence record and viewer page to the gh-pages branch. Requires contents: write permission in the calling workflow."
+    required: false
+    default: "false"
+
+outputs:
+  verdict:
+    description: "PASS or FAIL, decided by the deterministic checks."
+    value: ${{ steps.summarize.outputs.verdict }}
+  record-hash:
+    description: "Hash of the sealed evidence record."
+    value: ${{ steps.summarize.outputs.record_hash }}
+  record-path:
+    description: "Path of the evidence record JSON in the workspace."
+    value: ${{ steps.summarize.outputs.record_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install VerifyGate
+      shell: bash
+      run: pip install --quiet "verifygate @ git+https://github.com/ToniAdreal/verifygate"
+
+    - name: Run deterministic checks
+      id: run
+      shell: bash
+      run: |
+        set +e
+        python3 -m verifygate run --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" --mode judge --out evidence-record.json
+        echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+        set -e
+
+    - name: Verify evidence chain and summarize
+      id: summarize
+      shell: bash
+      run: |
+        python3 -m verifygate verify --record evidence-record.json --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" > verify-output.txt 2>&1 || true
+        python3 "${{ github.action_path }}/scripts/summarize.py" evidence-record.json verify-output.txt
+
+    - name: Upload evidence record
+      uses: actions/upload-artifact@v4
+      with:
+        name: verifygate-evidence
+        path: evidence-record.json
+
+    - name: Publish evidence to gh-pages
+      if: inputs.publish-evidence == 'true'
+      shell: bash
+      run: |
+        python3 "${{ github.action_path }}/scripts/publish_evidence.py" \
+          --record evidence-record.json \
+          --verify-output verify-output.txt \
+          --viewer-dir "${{ github.action_path }}/docs" \
+          --repo "${{ github.repository }}" \
+          --pr "${{ github.event.pull_request.number }}" \
+          --commit "${{ github.sha }}"
+
+    - name: Enforce verdict
+      if: inputs.fail-on-fail == 'true' && steps.summarize.outputs.verdict != 'PASS'
+      shell: bash
+      run: |
+        echo "VerifyGate verdict: ${{ steps.summarize.outputs.verdict }}. The deterministic checks did not pass; see the evidence record."
+        exit 1

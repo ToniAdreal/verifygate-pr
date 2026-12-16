@@ -1,0 +1,45 @@
+{
+  "tool": "verifygate",
+  "version": "1.208.0",
+  "chain_version": 3,
+  "created_at": "2026-12-16T07:17:52.526458+00:00",
+  "verdict": "PASS",
+  "replay": "python3 -m verifygate run --spec samples-js/spec.json --candidate samples-js/passing --mode judge",
+  "entries": [
+    {
+      "kind": "header",
+      "hash": "cad7d340c91dc1d9678133608fdb91a7de21e9205d52d54b1f26f3897cfbcb03",
+      "spec_name": "cart-total-tax-fix",
+      "spec_hash": "f9c36f2a2918c790004ce548874522d08990927bd12c4d1f0baa85d36539c1b7",
+      "candidate_tree_hash": "9a14fb0f5a7997e0c0af5f961136e3a616c15600cc35befe0c391ae3ce7dda48",
+      "mode": "judge"
+    },
+    {
+      "kind": "check",
+      "hash": "5c93d186c0f096aad4b1e7973641965b5448b19cd28c45152bd2756d52882d75",
+      "name": "unit_tests",
+      "command": "node --test",
+      "exit_code": 0,
+      "duration_ms": 1350,
+      "stdout_tail": "\u2714 subtotal sums price * qty (4.192493ms)\n\u2714 total applies the tax rate (0.489325ms)\n\u2714 total rounds to cents (0.201483ms)\n\u2714 total with zero tax equals the subtotal (1.930262ms)\n\u2139 tests 4\n\u2139 suites 0\n\u2139 pass 4\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 812.08525\n",
+      "stderr_tail": "",
+      "timed_out": false,
+      "verdict": "PASS"
+    },
+    {
+      "kind": "check",
+      "hash": "26a0ac19bc0071dcdc48e34048cc208902b1b99dc88d0b23afc0ab6f44a27077",
+      "name": "repro_script",
+      "command": "node repro.js",
+      "exit_code": 0,
+      "duration_ms": 740,
+      "stdout_tail": "repro OK: 24\n",
+      "stderr_tail": "",
+      "timed_out": false,
+      "verdict": "PASS"
+    }
+  ],
+  "record_hash": "8432db9525685e11000a8748c6a6569a4390218284db3991244e568a590ab790",
+  "signature": "a0d27ce2ce9c18a7496fe7f0f81af7ceb36e0303f6f8b335ec81c8f12b40a1d8",
+  "signing_key_is_default_dev_key": true
+}

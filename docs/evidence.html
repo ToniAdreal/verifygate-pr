@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evidence — VerifyGate PR</title>
+<link rel="icon" href="assets/logo-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap">
+  <nav class="top">
+    <a class="logo" href="index.html"><img src="assets/logo-icon.png" alt="">VerifyGate <span class="pr">PR</span></a>
+    <a class="btn secondary" href="history.html">Run history</a>
+  </nav>
+  <h1 style="font-size:32px;margin:12px 0 4px">Evidence</h1>
+  <div id="evidence-root"><p class="meta">Loading evidence record…</p></div>
+  <footer>
+    Evidence only — the viewer never changes the verdict. Deterministic checks decide PASS or FAIL; hash-chain integrity is shown separately.
+  </footer>
+</div>
+<script src="assets/app.js"></script>
+<script>renderEvidence();</script>
+</body>
+</html>

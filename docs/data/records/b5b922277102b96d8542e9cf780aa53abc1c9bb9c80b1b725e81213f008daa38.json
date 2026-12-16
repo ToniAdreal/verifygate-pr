@@ -1,0 +1,62 @@
+{
+  "tool": "verifygate",
+  "version": "1.208.0",
+  "chain_version": 3,
+  "created_at": "2026-12-16T07:18:02.905441+00:00",
+  "verdict": "FAIL",
+  "replay": "python3 -m verifygate run --spec samples/spec.json --candidate samples/failing --mode judge",
+  "entries": [
+    {
+      "kind": "header",
+      "hash": "b536a605488945d8b62bf9e8782cf882d8cbeb66f95a944f844869b8784545f8",
+      "spec_name": "stringtools-slugify-fix",
+      "spec_hash": "5477ea11ac6b862af5012c86edb334f6a498b1d674377e5c1e0a0a3c8814aba0",
+      "candidate_tree_hash": "5aa2047a510a0078a21ca17aec3dba1417fdb5e807a68143aee17e13683a5eec",
+      "mode": "judge"
+    },
+    {
+      "kind": "check",
+      "hash": "8ee6f13fc3e92ff0b54283f26f36e151082d61b74c0e5060792c1d2317a83baa",
+      "name": "unit_tests",
+      "command": "python3 -m pytest -q",
+      "exit_code": 1,
+      "duration_ms": 8012,
+      "stdout_tail": "FFF.                                                                     [100%]\n=================================== FAILURES ===================================\n______________________________ test_slugify_basic ______________________________\n\n    def test_slugify_basic():\n>       assert slugify(\"Hello World\") == \"hello-world\"\nE       AssertionError: assert 'Hello-World' == 'hello-world'\nE         \nE         - hello-world\nE         ? ^     ^\nE         + Hello-World\nE         ? ^     ^\n\ntest_stringtools.py:5: AssertionError\n___________________________ test_slugify_punctuation ___________________________\n\n    def test_slugify_punctuation():\n>       assert slugify(\"Hello, World!\") == \"hello-world\"\nE       AssertionError: assert 'Hello,-World!' == 'hello-world'\nE         \nE         - hello-world\nE         ? ^     ^\nE         + Hello,-World!\nE         ? ^    + ^    +\n\ntest_stringtools.py:9: AssertionError\n______________________ test_slugify_collapses_separators _______________________\n\n    def test_slugify_collapses_separators():\n>       assert slugify(\"  Multiple   Spaces  \") == \"multiple-spaces\"\nE       AssertionError: assert 'Multiple---Spaces' == 'multiple-spaces'\nE         \nE         - multiple-spaces\nE         ? ^        ^\nE         + Multiple---Spaces\nE         ? ^        ^^^\n\ntest_stringtools.py:13: AssertionError\n=========================== short test summary info ============================\nFAILED test_stringtools.py::test_slugify_basic - AssertionError: assert 'Hell...\nFAILED test_stringtools.py::test_slugify_punctuation - AssertionError: assert...\nFAILED test_stringtools.py::test_slugify_collapses_separators - AssertionErro...\n3 failed, 1 passed in 0.10s\n",
+      "stderr_tail": "",
+      "timed_out": false,
+      "verdict": "FAIL"
+    },
+    {
+      "kind": "check",
+      "hash": "b50defe7e7146cfba3683d6766a61519847e532817008999f51cddf94b6e1cab",
+      "name": "repro_script",
+      "command": "python3 repro.py",
+      "exit_code": 1,
+      "duration_ms": 576,
+      "stdout_tail": "",
+      "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/verifygate-idh_nkil/repro.py\", line 5, in <module>\n    assert result == \"hello-world\", f\"slugify repro failed: got {result!r}\"\n           ^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: slugify repro failed: got 'Hello,-World!'\n",
+      "timed_out": false,
+      "verdict": "FAIL"
+    },
+    {
+      "kind": "diagnosis",
+      "hash": "bc9a6ad4dd376bf506b890e7346f7b180ed55fed416e69dff77d443ec5b06a28",
+      "explanation": "## Diagnosis (mock, template-rendered from real check output)\n\n### unit_tests \u2014 `python3 -m pytest -q`\nExit code: 1.\nKey output line: `3 failed, 1 passed in 0.10s`\nLikely cause: the candidate's behaviour diverges from the spec on this check. Fix the candidate, not the check.\n\n### repro_script \u2014 `python3 repro.py`\nExit code: 1.\nKey output line: `AssertionError: slugify repro failed: got 'Hello,-World!'`\nLikely cause: the candidate's behaviour diverges from the spec on this check. Fix the candidate, not the check.",
+      "references": [
+        {
+          "title": "Mock reference (Judge Mode): Python documentation",
+          "url": "https://docs.python.org/3/",
+          "snippet": "Canned reference for query: 3 failed, 1 passed in 0.10s \u2014 error reference and current documentation",
+          "source": "mock"
+        }
+      ],
+      "llm_adapter": "mock-deterministic",
+      "reference_source": "mock-deterministic",
+      "reference_error": null,
+      "diagnosis_error": null
+    }
+  ],
+  "record_hash": "b5b922277102b96d8542e9cf780aa53abc1c9bb9c80b1b725e81213f008daa38",
+  "signature": "ce6cd509953f00c7d1aff279aa4ade6d86316166b5b7438095a17af5c73e23f8",
+  "signing_key_is_default_dev_key": true
+}

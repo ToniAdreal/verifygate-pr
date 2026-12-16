@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VerifyGate PR — Merge only what passed.</title>
+<meta name="description" content="Deterministic checks on every pull request, with hash-chained, replayable evidence.">
+<link rel="icon" href="assets/logo-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap">
+  <nav class="top">
+    <a class="logo" href="index.html"><img src="assets/logo-icon.png" alt="">VerifyGate <span class="pr">PR</span></a>
+    <a class="btn" href="https://github.com/ToniAdreal/verifygate-pr">Install on GitHub</a>
+  </nav>
+
+  <section class="hero">
+    <div>
+      <div class="eyebrow">VerifyGate PR</div>
+      <h1>Agents can write the code. Only reproducible checks decide whether it passes.</h1>
+      <p class="sub">Deterministic checks on every pull request, with hash-chained, replayable evidence.</p>
+      <div class="actions">
+        <a class="btn" href="https://github.com/ToniAdreal/verifygate-pr">Install on GitHub</a>
+        <a class="btn secondary" href="evidence.html">View sample evidence</a>
+      </div>
+    </div>
+    <div class="card" id="preview-root">
+      <p class="meta">Loading sample evidence…</p>
+    </div>
+  </section>
+
+  <section class="features">
+    <div class="card">
+      <h3>Deterministic checks</h3>
+      <p>Any shell command decides PASS or FAIL.</p>
+    </div>
+    <div class="card">
+      <h3>Hash-chained evidence</h3>
+      <p>Every run links to the last. Tamper-evident.</p>
+    </div>
+    <div class="card">
+      <h3>Required PR check</h3>
+      <p>A required status check on every pull request.</p>
+    </div>
+  </section>
+
+  <section class="steps">
+    <div class="step"><div class="n">1</div><p>Install on a repo</p></div>
+    <div class="step"><div class="n">2</div><p>Agent opens a pull request</p></div>
+    <div class="step"><div class="n">3</div><p>Checks run, verdict posted</p></div>
+    <div class="step"><div class="n">4</div><p>Open the evidence</p></div>
+  </section>
+
+  <section class="cta">
+    <h2>Merge only what passed.</h2>
+    <a class="btn" href="https://github.com/ToniAdreal/verifygate-pr">Install on GitHub</a>
+  </section>
+
+  <footer>
+    VerifyGate PR · Evidence only — the viewer never changes the verdict. ·
+    <a href="history.html">Run history</a> ·
+    <a href="https://github.com/ToniAdreal/verifygate">VerifyGate core</a>
+  </footer>
+</div>
+<script src="assets/app.js"></script>
+<script>renderLandingPreview();</script>
+</body>
+</html>
