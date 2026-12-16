@@ -63,8 +63,12 @@ def main() -> int:
             if _branch_exists(remote, tmp) else _init_orphan(remote, tmp)
         pages = tmp + "/pages"
 
-        # Viewer assets: copy if missing so local customizations survive.
+        # Viewer assets: copy pages and assets if missing so local
+        # customizations survive. Never copy the bundled data/ directory:
+        # it would clobber the live evidence index on gh-pages.
         for name in os.listdir(args.viewer_dir):
+            if name == "data":
+                continue
             src = os.path.join(args.viewer_dir, name)
             dst = os.path.join(pages, name)
             if os.path.isdir(src):
