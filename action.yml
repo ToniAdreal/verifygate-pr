@@ -75,6 +75,8 @@ runs:
     - name: Publish evidence to gh-pages
       if: inputs.publish-evidence == 'true'
       shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         python3 "${{ github.action_path }}/scripts/publish_evidence.py" \
           --record evidence-record.json \
