@@ -115,6 +115,33 @@ means the checks failed and the evidence of that failure is intact.
 The hosted viewer stores and displays evidence only; it never changes
 a verdict.
 
+## AI evals harness
+
+`scripts/eval_harness.py` replays recorded request/response fixtures
+through deterministic checks: model identity consistency, response
+schema compliance, latency budgets, and refusal-behavior
+classification. Each case is scored (weights supported), the report
+carries a content hash so identical input always seals identical
+evidence, and a threshold gate turns the score into a CI verdict:
+below the threshold, or any critical case failing, exits non-zero.
+Reports render as JSON and Markdown, and diff against a baseline
+report case by case.
+
+```bash
+python3 scripts/eval_harness.py \
+  --fixtures examples/evals/fixtures.json \
+  --min-score 90 \
+  --json-out eval-report.json \
+  --md-out eval-report.md
+```
+
+Honest boundary: the harness replays recorded fixtures and makes no
+live model calls. Recording fixtures from a live endpoint is an
+upstream step; the gate itself stays deterministic and replayable,
+which is the same discipline the evidence chain applies to code.
+Seeded sampling (`--sample-size` with the fixture `seed`) selects a
+reproducible subset for large suites.
+
 ## Status
 
 MVP. VerifyGate core: 2,921 tests passing, version 1.208.0. This
