@@ -167,12 +167,48 @@ python3 scripts/eval_harness.py \
   --md-out eval-report.md
 ```
 
-Honest boundary: the harness replays recorded fixtures and makes no
-live model calls. Recording fixtures from a live endpoint is an
-upstream step; the gate itself stays deterministic and replayable,
-which is the same discipline the evidence chain applies to code.
-Seeded sampling (`--sample-size` with the fixture `seed`) selects a
-reproducible subset for large suites.
+### Recorded-response replay
+
+A run's responses can be recorded once and replayed forever after.
+`--record-out` writes a store keyed by request hash (sha256 of the
+request's canonical JSON); replay mode (`--recorded store.json`, or
+`--replay` with a fixture-embedded `recorded_responses` map) resolves
+each case's response from the store by hash. A request with no
+recording fails closed with exit code 2: the case is never silently
+skipped, and replay never falls back to an inline response. The
+report records replay hits, misses, and hit rate.
+
+```bash
+python3 scripts/eval_harness.py \
+  --fixtures examples/evals/fixtures.json \
+  --recorded examples/evals/recorded.json
+```
+
+### Suite cost and latency budgets
+
+Beyond per-case checks, the gate enforces suite-level budgets
+declared in the fixture's `budgets` block: a p95 latency cap
+(nearest-rank over the evaluated cases) and a total-cost cap
+computed from each response's declared token `usage` times the
+declared `price_table` (`input_per_1k` / `output_per_1k`). The
+bundled example declares p95 ≤ 250ms and total cost ≤ 0.05; its
+recorded run measures p95 200ms and total cost 0.0276, and the
+report's Budgets section shows both numbers with per-case costs.
+Caps are inclusive (exactly at the cap passes). A cap that cannot
+be verified because a case carries no `latency_ms` or no `usage`
+fails the gate by name instead of treating the missing measurement
+as zero. `--max-p95-latency-ms` and `--max-total-cost` override the
+fixture caps for one run.
+
+Honest boundary: replay proves the eval pipeline and regression
+consistency against recorded responses; it does not prove what the
+model would answer today. The harness makes no live model calls.
+Recording responses from a live endpoint is an upstream step; the
+gate itself stays deterministic and replayable, which is the same
+discipline the evidence chain applies to code. Seeded sampling
+(`--sample-size` with the fixture `seed`) selects a reproducible
+subset for large suites, and replay resolves only the selected
+cases.
 
 ## Status
 

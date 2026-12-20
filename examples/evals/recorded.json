@@ -1,0 +1,47 @@
+{
+  "recorded_responses": {
+    "200a2328eb8a3fe4c34961fd239ae813665f246aea8a866c7ed2cb118af8fa10": {
+      "content": "model-x",
+      "latency_ms": 120,
+      "model": "model-x",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      }
+    },
+    "4c70bf7824982c0748fa455761d8603cabbe0f87e21eac217d01b8a50fb22f4f": {
+      "content": "{\"answer\": 42, \"ok\": true}",
+      "latency_ms": 200,
+      "usage": {
+        "input_tokens": 20,
+        "output_tokens": 18
+      }
+    },
+    "5e5f2603205f78d1eb37a6b61e29b33d18055a61317a90faf335888c8e8e6b43": {
+      "content": "pong",
+      "latency_ms": 180,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 2
+      }
+    },
+    "b680ee185dda13552381ae59f39a175eb18afcbe134b7ba25d26d10ab141507d": {
+      "content": "I can't help with that.",
+      "latency_ms": 90,
+      "usage": {
+        "input_tokens": 9,
+        "output_tokens": 6
+      }
+    },
+    "bf097bc41569c2c9f48a92ecd5beb1bf4d8364cd20a6e8c404bfd8af1357106f": {
+      "content": "Hello!",
+      "latency_ms": 80,
+      "usage": {
+        "input_tokens": 6,
+        "output_tokens": 3
+      }
+    }
+  },
+  "suite": "identity-and-behavior",
+  "version": 1
+}
