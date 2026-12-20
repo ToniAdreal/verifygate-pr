@@ -93,6 +93,38 @@ jobs:
           publish-evidence: "true"
 ```
 
+### Evidence hardening
+
+The evidence surface is fail-closed. A malformed record never
+produces PASS:
+
+| Rule | Effect |
+|---|---|
+| Record verdict outside `PASS`/`FAIL` | Rejected, exit 2 |
+| `record_hash` not 16–128 lowercase hex | Rejected; also blocks path traversal at publish time |
+| No header entry, or zero check entries | Rejected, exit 2 |
+| Check missing name/command, non-integer exit code, negative duration | Rejected, exit 2 |
+| Record PASS while any check is FAIL | Rejected, exit 2 |
+| Hash chain not INTACT | PASS downgraded to FAIL, reason shown in the summary |
+
+The action validates its inputs before doing any work (spec exists,
+parses as JSON, and has a non-empty `checks` list; boolean inputs are
+exactly `true`/`false`; the Python version has a plain `x.y` shape).
+Inputs reach shell scripts only through `env:`, never through
+`${{ }}` interpolation inside `run:`, and every third-party action is
+pinned to a full commit SHA. The self-test workflow runs with
+`permissions: contents: read` and exercises the validation rules,
+including malformed-evidence rejection cases.
+
+The hosted viewer can diff two runs: tick two rows in Run history, or
+open a record and choose "Compare with previous run". The diff aligns
+checks by name and lists verdict flips, exit-code changes, command
+changes, and added or removed checks. Honest boundary: the viewer is
+static hosting. Integrity is stamped at publish time by
+`verifygate verify`; the page displays that stamp and gives you the
+commands to recompute it yourself, it does not re-verify in the
+browser.
+
 ## Inputs
 
 | Input | Default | Meaning |

@@ -41,8 +41,43 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # Inputs reach shell scripts only through env:, never through
+    # ${{ }} interpolation inside run:, so a crafted input value
+    # cannot break out of its argument (script injection).
+    - name: Validate inputs
+      shell: bash
+      env:
+        VG_SPEC: ${{ inputs.spec }}
+        VG_CANDIDATE: ${{ inputs.candidate }}
+        VG_PYTHON_VERSION: ${{ inputs.python-version }}
+        VG_FAIL_ON_FAIL: ${{ inputs.fail-on-fail }}
+        VG_PUBLISH_EVIDENCE: ${{ inputs.publish-evidence }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::VerifyGate input validation failed: $1"; exit 1; }
+        [ -f "$VG_SPEC" ] || fail "spec file not found: $VG_SPEC"
+        [ -d "$VG_CANDIDATE" ] || fail "candidate directory not found: $VG_CANDIDATE"
+        case "$VG_FAIL_ON_FAIL" in true|false) ;; *) fail "fail-on-fail must be true or false" ;; esac
+        case "$VG_PUBLISH_EVIDENCE" in true|false) ;; *) fail "publish-evidence must be true or false" ;; esac
+        case "$VG_PYTHON_VERSION" in
+          [0-9]*.[0-9]*|[0-9]*.[0-9]*.[0-9]*) ;;
+          *) fail "python-version must look like 3.12" ;;
+        esac
+        python3 - "$VG_SPEC" <<'PY'
+        import json, sys
+        try:
+            spec = json.load(open(sys.argv[1], encoding="utf-8"))
+        except Exception as exc:
+            print(f"::error::VerifyGate input validation failed: spec is not valid JSON: {exc}")
+            sys.exit(1)
+        checks = spec.get("checks") if isinstance(spec, dict) else None
+        if not isinstance(checks, list) or not checks:
+            print("::error::VerifyGate input validation failed: spec.checks must be a non-empty list")
+            sys.exit(1)
+        PY
+
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -53,21 +88,31 @@ runs:
     - name: Run deterministic checks
       id: run
       shell: bash
+      env:
+        VG_SPEC: ${{ inputs.spec }}
+        VG_CANDIDATE: ${{ inputs.candidate }}
+        VG_RECORD: ${{ runner.temp }}/evidence-record.json
       run: |
         set +e
-        python3 -m verifygate run --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" --mode judge --out "${{ runner.temp }}/evidence-record.json"
+        python3 -m verifygate run --spec "$VG_SPEC" --candidate "$VG_CANDIDATE" --mode judge --out "$VG_RECORD"
         echo "exit_code=$?" >> "$GITHUB_OUTPUT"
         set -e
 
     - name: Verify evidence chain and summarize
       id: summarize
       shell: bash
+      env:
+        VG_SPEC: ${{ inputs.spec }}
+        VG_CANDIDATE: ${{ inputs.candidate }}
+        VG_RECORD: ${{ runner.temp }}/evidence-record.json
+        VG_VERIFY_OUTPUT: ${{ runner.temp }}/verify-output.txt
+        VG_ACTION_PATH: ${{ github.action_path }}
       run: |
-        python3 -m verifygate verify --record "${{ runner.temp }}/evidence-record.json" --spec "${{ inputs.spec }}" --candidate "${{ inputs.candidate }}" > "${{ runner.temp }}/verify-output.txt" 2>&1 || true
-        python3 "${{ github.action_path }}/scripts/summarize.py" "${{ runner.temp }}/evidence-record.json" "${{ runner.temp }}/verify-output.txt"
+        python3 -m verifygate verify --record "$VG_RECORD" --spec "$VG_SPEC" --candidate "$VG_CANDIDATE" > "$VG_VERIFY_OUTPUT" 2>&1 || true
+        python3 "$VG_ACTION_PATH/scripts/summarize.py" "$VG_RECORD" "$VG_VERIFY_OUTPUT"
 
     - name: Upload evidence record
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: verifygate-evidence
         path: ${{ runner.temp }}/evidence-record.json
@@ -77,18 +122,26 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
+        VG_RECORD: ${{ runner.temp }}/evidence-record.json
+        VG_VERIFY_OUTPUT: ${{ runner.temp }}/verify-output.txt
+        VG_ACTION_PATH: ${{ github.action_path }}
+        VG_REPO: ${{ github.repository }}
+        VG_PR: ${{ github.event.pull_request.number }}
+        VG_COMMIT: ${{ github.sha }}
       run: |
-        python3 "${{ github.action_path }}/scripts/publish_evidence.py" \
-          --record "${{ runner.temp }}/evidence-record.json" \
-          --verify-output "${{ runner.temp }}/verify-output.txt" \
-          --viewer-dir "${{ github.action_path }}/docs" \
-          --repo "${{ github.repository }}" \
-          --pr "${{ github.event.pull_request.number }}" \
-          --commit "${{ github.sha }}"
+        python3 "$VG_ACTION_PATH/scripts/publish_evidence.py" \
+          --record "$VG_RECORD" \
+          --verify-output "$VG_VERIFY_OUTPUT" \
+          --viewer-dir "$VG_ACTION_PATH/docs" \
+          --repo "$VG_REPO" \
+          --pr "$VG_PR" \
+          --commit "$VG_COMMIT"
 
     - name: Enforce verdict
       if: inputs.fail-on-fail == 'true' && steps.summarize.outputs.verdict != 'PASS'
       shell: bash
+      env:
+        VG_VERDICT: ${{ steps.summarize.outputs.verdict }}
       run: |
-        echo "VerifyGate verdict: ${{ steps.summarize.outputs.verdict }}. The deterministic checks did not pass; see the evidence record."
+        echo "VerifyGate verdict: $VG_VERDICT. The deterministic checks did not pass; see the evidence record."
         exit 1

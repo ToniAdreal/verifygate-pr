@@ -12,10 +12,34 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+VERDICTS = ("PASS", "FAIL")
+RECORD_HASH_RE = re.compile(r"^[0-9a-f]{16,128}$")
+
+
+def validate_publishable(record: object) -> list[str]:
+    """Gate publishing on a well-formed record; empty means publishable.
+
+    record_hash becomes a file name under data/records/, so it must be
+    plain lowercase hex: anything else (empty, path separators, dots)
+    is rejected before any file or git operation happens.
+    """
+    errors: list[str] = []
+    if not isinstance(record, dict):
+        return ["record is not a JSON object"]
+    record_hash = record.get("record_hash")
+    if not isinstance(record_hash, str) or not RECORD_HASH_RE.match(record_hash):
+        errors.append("record_hash must be 16-128 lowercase hex characters")
+    if record.get("verdict") not in VERDICTS:
+        errors.append(f"verdict must be one of {VERDICTS}, got {record.get('verdict')!r}")
+    if not isinstance(record.get("entries"), list):
+        errors.append("entries must be a list")
+    return errors
 
 
 def run(cmd: list[str], cwd: str) -> None:
@@ -34,6 +58,13 @@ def main() -> int:
 
     with open(args.record, encoding="utf-8") as fh:
         record = json.load(fh)
+
+    errors = validate_publishable(record)
+    if errors:
+        for error in errors:
+            print(f"error: refusing to publish evidence: {error}", file=sys.stderr)
+        return 2
+
     with open(args.verify_output, encoding="utf-8", errors="replace") as fh:
         verify_text = fh.read()
 
