@@ -7,7 +7,7 @@ classification), score them, and gate on a threshold. The same input
 always produces the same report, including its content hash, so a
 report can be sealed as evidence and diffed against a baseline.
 
-Two regression-safety layers sit on top of the per-case checks:
+Three regression-safety layers sit on top of the per-case checks:
 
 - Recorded-response replay: a run's responses are recorded into a
   store keyed by request hash. Replay mode resolves each case's
@@ -17,6 +17,13 @@ Two regression-safety layers sit on top of the per-case checks:
   cap and a total-cost cap (declared token usage times a declared
   price table), so a model change that keeps answers correct but
   gets slower or more expensive still fails CI.
+- Multi-run statistics: the same suite run N times yields a per-case
+  pass rate with a Wilson confidence interval. Critical cases must
+  clear a lower-bound threshold and non-critical cases a weighted
+  suite lower bound, so a flaky case cannot pass on one lucky run;
+  a paired comparison against a baseline names cases whose interval
+  moved entirely below the baseline interval. A single run (N=1)
+  degenerates to the legacy score gate and says so in the report.
 
 Honest boundary: replay proves the eval pipeline and regression
 consistency against recorded responses. It does not prove what the
@@ -509,17 +516,8 @@ def run_evals(
     return report
 
 
-def evaluate_gate(
-    report: dict[str, Any], min_score: float = 100.0
-) -> dict[str, Any]:
+def _budget_reasons(report: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
-    if report["score"] >= min_score:
-        pass
-    else:
-        reasons.append(f"score {report['score']} below threshold {min_score}")
-    for result in report["results"]:
-        if result["critical"] and not result["passed"]:
-            reasons.append(f"critical case {result['id']!r} failed")
     budgets = report.get("budgets") or {}
     if budgets.get("max_p95_latency_ms") is not None:
         if budgets.get("cases_missing_latency"):
@@ -541,6 +539,19 @@ def evaluate_gate(
             reasons.append(
                 f"total cost {budgets['total_cost']} exceeds budget {budgets['max_total_cost']}"
             )
+    return reasons
+
+
+def evaluate_gate(
+    report: dict[str, Any], min_score: float = 100.0
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    if report["score"] < min_score:
+        reasons.append(f"score {report['score']} below threshold {min_score}")
+    for result in report["results"]:
+        if result["critical"] and not result["passed"]:
+            reasons.append(f"critical case {result['id']!r} failed")
+    reasons.extend(_budget_reasons(report))
     return {"passed": not reasons, "min_score": min_score, "reasons": reasons}
 
 
@@ -569,6 +580,469 @@ def diff_reports(
         else:
             diff["unchanged"].append(case_id)
     return diff
+
+
+WILSON_Z_95 = 1.96
+DEFAULT_CRITICAL_LOWER = 0.8
+DEFAULT_SUITE_LOWER = 0.8
+
+
+def wilson_interval(
+    passes: int, runs: int, z: float = WILSON_Z_95
+) -> tuple[float, float]:
+    """Wilson score interval for a binomial pass rate.
+
+    Returns ``(low, high)`` clamped to ``[0, 1]``. The interval
+    quantifies sampling uncertainty over the observed runs only; it
+    does not prove the model's true pass probability. Invalid counts
+    fail closed with ``FixtureError``.
+    """
+    if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
+        raise FixtureError("wilson interval: runs must be a positive integer")
+    if isinstance(passes, bool) or not isinstance(passes, int) or not 0 <= passes <= runs:
+        raise FixtureError("wilson interval: passes must be an integer in [0, runs]")
+    if not _is_number(z) or not math.isfinite(float(z)) or float(z) <= 0:
+        raise FixtureError("wilson interval: z must be a positive finite number")
+    z = float(z)
+    p = passes / runs
+    z2 = z * z
+    denom = 1.0 + z2 / runs
+    centre = (p + z2 / (2.0 * runs)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / runs + z2 / (4.0 * runs * runs)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def _validate_lower_threshold(name: str, value: Any) -> float:
+    if not _is_number(value) or not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
+        raise FixtureError(f"{name} must be a number in [0, 1]")
+    return float(value)
+
+
+def _report_case_map(report: Any, where: str) -> dict[str, dict[str, Any]]:
+    if not isinstance(report, dict) or not isinstance(report.get("results"), list):
+        raise FixtureError(f"{where}: report must carry a 'results' list")
+    cases: dict[str, dict[str, Any]] = {}
+    for result in report["results"]:
+        if not isinstance(result, dict):
+            raise FixtureError(f"{where}: each result must be an object")
+        case_id = result.get("id")
+        if not isinstance(case_id, str) or not case_id:
+            raise FixtureError(f"{where}: each result needs a non-empty string 'id'")
+        if case_id in cases:
+            raise FixtureError(f"{where}: duplicate case id {case_id!r}")
+        if not isinstance(result.get("passed"), bool):
+            raise FixtureError(f"{where}: case {case_id!r} 'passed' must be a boolean")
+        cases[case_id] = result
+    if not cases:
+        raise FixtureError(f"{where}: report carries no evaluated cases")
+    return cases
+
+
+def summarize_runs(
+    reports: list[dict[str, Any]], z: float = WILSON_Z_95
+) -> dict[str, Any]:
+    """Pool N single-run reports into per-case pass-rate statistics.
+
+    Every run must evaluate the same suite and the same case ids with
+    the same kind/critical/weight per case; pooling runs of different
+    suites would fabricate a pass rate, so any mismatch fails closed.
+    The suite lower bound is the weight-weighted mean of per-case
+    Wilson lower bounds (reported separately for non-critical cases,
+    which the gate judges as a suite). It is a weighted summary of
+    per-case intervals, not a pooled binomial interval.
+    """
+    if not isinstance(reports, list) or not reports:
+        raise FixtureError("summarize_runs: reports must be a non-empty list")
+    if not _is_number(z) or not math.isfinite(float(z)) or float(z) <= 0:
+        raise FixtureError("summarize_runs: z must be a positive finite number")
+    z = float(z)
+    maps = [_report_case_map(report, f"run {index + 1}") for index, report in enumerate(reports)]
+    suites = {report.get("suite", "unnamed-suite") for report in reports}
+    if len(suites) != 1:
+        raise FixtureError(f"summarize_runs: runs cover different suites: {sorted(suites)}")
+    reference_ids = set(maps[0])
+    for index, case_map in enumerate(maps[1:], start=2):
+        if set(case_map) != reference_ids:
+            missing = sorted(reference_ids - set(case_map))
+            extra = sorted(set(case_map) - reference_ids)
+            raise FixtureError(
+                f"summarize_runs: run {index} case set differs (missing {missing}, extra {extra})"
+            )
+    runs = len(reports)
+    cases: list[dict[str, Any]] = []
+    unstable: list[str] = []
+    stable_fail: list[str] = []
+    weighted_passes = 0.0
+    weighted_trials = 0.0
+    lower_weighted_sum = 0.0
+    lower_weight_total = 0.0
+    noncritical_lower_sum = 0.0
+    noncritical_weight_total = 0.0
+    for case_id in sorted(reference_ids):
+        first = maps[0][case_id]
+        kind = first.get("kind")
+        critical = bool(first.get("critical", False))
+        weight = float(first.get("weight", 1))
+        for index, case_map in enumerate(maps[1:], start=2):
+            other = case_map[case_id]
+            if (
+                other.get("kind") != kind
+                or bool(other.get("critical", False)) != critical
+                or float(other.get("weight", 1)) != weight
+            ):
+                raise FixtureError(
+                    f"summarize_runs: case {case_id!r} kind/critical/weight differs in run {index}"
+                )
+        passes = sum(1 for case_map in maps if case_map[case_id]["passed"])
+        low, high = wilson_interval(passes, runs, z)
+        if passes == runs:
+            verdict = "stable-pass"
+        elif passes == 0:
+            verdict = "stable-fail"
+            stable_fail.append(case_id)
+        else:
+            verdict = "unstable"
+            unstable.append(case_id)
+        cases.append(
+            {
+                "id": case_id,
+                "kind": kind,
+                "critical": critical,
+                "weight": weight,
+                "passes": passes,
+                "runs": runs,
+                "pass_rate": round(passes / runs, 6),
+                "wilson_low": round(low, 6),
+                "wilson_high": round(high, 6),
+                "verdict": verdict,
+            }
+        )
+        weighted_passes += weight * passes
+        weighted_trials += weight * runs
+        lower_weighted_sum += weight * low
+        lower_weight_total += weight
+        if not critical:
+            noncritical_lower_sum += weight * low
+            noncritical_weight_total += weight
+    stats: dict[str, Any] = {
+        "suite": reports[0].get("suite", "unnamed-suite"),
+        "runs": runs,
+        "single_run": runs == 1,
+        "z": z,
+        "cases": cases,
+        "suite_pass_rate": round(weighted_passes / weighted_trials, 6) if weighted_trials else 0.0,
+        "suite_lower": round(lower_weighted_sum / lower_weight_total, 6) if lower_weight_total else 0.0,
+        "noncritical_lower": (
+            round(noncritical_lower_sum / noncritical_weight_total, 6)
+            if noncritical_weight_total
+            else None
+        ),
+        "unstable": unstable,
+        "stable_fail": stable_fail,
+        "per_run": [
+            {
+                "score": report.get("score"),
+                "passed": report.get("passed"),
+                "failed": report.get("failed"),
+                "content_hash": report.get("content_hash"),
+            }
+            for report in reports
+        ],
+    }
+    stats["content_hash"] = content_hash(stats)
+    return stats
+
+
+def paired_comparison(
+    current: dict[str, Any], baseline: dict[str, Any]
+) -> dict[str, Any]:
+    """Paired per-case comparison of two multi-run summaries.
+
+    A case is significantly degraded when its whole current Wilson
+    interval sits below the baseline interval (``current_high <
+    baseline_low``); touching intervals count as inconclusive, which
+    keeps the comparison conservative. Both summaries must use the
+    same ``z`` or the intervals are not comparable.
+    """
+    for label, stats in (("current", current), ("baseline", baseline)):
+        if not isinstance(stats, dict) or not isinstance(stats.get("cases"), list):
+            raise FixtureError(f"paired comparison: {label} statistics must carry a 'cases' list")
+    if float(current.get("z", WILSON_Z_95)) != float(baseline.get("z", WILSON_Z_95)):
+        raise FixtureError("paired comparison: z differs between current and baseline")
+    cur = {case["id"]: case for case in current["cases"]}
+    base = {case["id"]: case for case in baseline["cases"]}
+    per_case: list[dict[str, Any]] = []
+    degraded: list[str] = []
+    improved: list[str] = []
+    inconclusive: list[str] = []
+    for case_id in sorted(set(cur) & set(base)):
+        cur_case = cur[case_id]
+        base_case = base[case_id]
+        if cur_case["wilson_high"] < base_case["wilson_low"]:
+            verdict = "degraded"
+            degraded.append(case_id)
+        elif cur_case["wilson_low"] > base_case["wilson_high"]:
+            verdict = "improved"
+            improved.append(case_id)
+        else:
+            verdict = "inconclusive"
+            inconclusive.append(case_id)
+        per_case.append(
+            {
+                "id": case_id,
+                "critical": bool(cur_case.get("critical", False)),
+                "current_pass_rate": cur_case["pass_rate"],
+                "baseline_pass_rate": base_case["pass_rate"],
+                "pass_rate_delta": round(cur_case["pass_rate"] - base_case["pass_rate"], 6),
+                "current_interval": [cur_case["wilson_low"], cur_case["wilson_high"]],
+                "baseline_interval": [base_case["wilson_low"], base_case["wilson_high"]],
+                "verdict": verdict,
+            }
+        )
+    return {
+        "per_case": per_case,
+        "degraded": degraded,
+        "improved": improved,
+        "inconclusive": inconclusive,
+        "added": sorted(set(cur) - set(base)),
+        "removed": sorted(set(base) - set(cur)),
+    }
+
+
+def _paired_reasons(paired: dict[str, Any] | None) -> list[str]:
+    if not paired:
+        return []
+    by_id = {entry["id"]: entry for entry in paired["per_case"]}
+    reasons: list[str] = []
+    for case_id in paired["degraded"]:
+        entry = by_id[case_id]
+        reasons.append(
+            f"paired regression: case {case_id!r} pass rate {entry['current_pass_rate']} "
+            f"vs baseline {entry['baseline_pass_rate']} (Wilson intervals disjoint)"
+        )
+    return reasons
+
+
+def evaluate_statistical_gate(
+    stats: dict[str, Any],
+    run_reports: list[dict[str, Any]] | None = None,
+    min_score: float = 100.0,
+    critical_lower: float = DEFAULT_CRITICAL_LOWER,
+    suite_lower: float = DEFAULT_SUITE_LOWER,
+    paired: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Gate a multi-run summary.
+
+    With one run the gate degenerates to the legacy single-run gate
+    (score threshold, critical failures, budgets) so existing CI
+    behavior is unchanged; the returned dict declares
+    ``single_run: true``. With two or more runs, critical cases must
+    clear ``critical_lower`` on their Wilson lower bound, the
+    non-critical weighted lower bound must clear ``suite_lower``,
+    every run's budget caps still apply, and paired regressions
+    against a baseline fail by name. Threshold comparisons are
+    inclusive: a lower bound exactly at the threshold passes.
+    """
+    critical_lower = _validate_lower_threshold("critical_lower", critical_lower)
+    suite_lower = _validate_lower_threshold("suite_lower", suite_lower)
+    if stats.get("single_run"):
+        if not run_reports or len(run_reports) != 1:
+            raise FixtureError(
+                "statistical gate: single-run statistics require the one run report"
+            )
+        legacy = evaluate_gate(run_reports[0], min_score=min_score)
+        reasons = list(legacy["reasons"]) + _paired_reasons(paired)
+        return {
+            "passed": not reasons,
+            "min_score": min_score,
+            "critical_lower": critical_lower,
+            "suite_lower": suite_lower,
+            "single_run": True,
+            "reasons": reasons,
+        }
+    reasons: list[str] = []
+    for case in stats["cases"]:
+        if case["critical"] and case["wilson_low"] < critical_lower:
+            reasons.append(
+                f"critical case {case['id']!r} Wilson lower bound {case['wilson_low']} "
+                f"below {critical_lower} ({case['passes']}/{case['runs']} passes, {case['verdict']})"
+            )
+    noncritical_lower = stats.get("noncritical_lower")
+    if noncritical_lower is not None and noncritical_lower < suite_lower:
+        unstable_noncritical = [
+            case["id"]
+            for case in stats["cases"]
+            if not case["critical"] and case["verdict"] == "unstable"
+        ]
+        detail = (
+            f"; unstable non-critical cases: {', '.join(unstable_noncritical)}"
+            if unstable_noncritical
+            else ""
+        )
+        reasons.append(
+            f"non-critical suite Wilson lower bound {noncritical_lower} "
+            f"below {suite_lower}{detail}"
+        )
+    for index, report in enumerate(run_reports or [], start=1):
+        for reason in _budget_reasons(report):
+            reasons.append(f"run {index}: {reason}")
+    reasons.extend(_paired_reasons(paired))
+    return {
+        "passed": not reasons,
+        "min_score": min_score,
+        "critical_lower": critical_lower,
+        "suite_lower": suite_lower,
+        "single_run": False,
+        "reasons": reasons,
+    }
+
+
+def run_multi_evals(
+    datasets: list[dict[str, Any]],
+    sample_size: int | None = None,
+    replay: bool = False,
+    recorded_store: dict[str, Any] | None = None,
+    min_score: float = 100.0,
+    critical_lower: float = DEFAULT_CRITICAL_LOWER,
+    suite_lower: float = DEFAULT_SUITE_LOWER,
+    baseline_stats: dict[str, Any] | None = None,
+    z: float = WILSON_Z_95,
+) -> dict[str, Any]:
+    """Run the suite once per dataset and gate on pooled statistics.
+
+    Each dataset is one run of the same suite (for example N recorded
+    variants of the same requests). Sampling and replay options apply
+    to every run identically. Returns the statistics, the statistical
+    gate, the paired comparison (when a baseline is given), and the
+    full per-run reports for audit.
+    """
+    if not isinstance(datasets, list) or not datasets:
+        raise FixtureError("run_multi_evals: datasets must be a non-empty list")
+    reports = [
+        run_evals(
+            data,
+            sample_size=sample_size,
+            replay=replay,
+            recorded_store=recorded_store,
+        )
+        for data in datasets
+    ]
+    stats = summarize_runs(reports, z=z)
+    paired = paired_comparison(stats, baseline_stats) if baseline_stats is not None else None
+    gate = evaluate_statistical_gate(
+        stats,
+        run_reports=reports,
+        min_score=min_score,
+        critical_lower=critical_lower,
+        suite_lower=suite_lower,
+        paired=paired,
+    )
+    return {"statistics": stats, "gate": gate, "paired": paired, "runs": reports}
+
+
+def load_baseline_stats(data: Any) -> dict[str, Any]:
+    """Load baseline statistics from a saved payload.
+
+    Accepts a multi-run payload (``{"statistics": {...}}``), a bare
+    statistics dict, or a single-run report/payload, which is pooled
+    as a one-run baseline. Anything else fails closed.
+    """
+    if isinstance(data, dict) and isinstance(data.get("statistics"), dict):
+        stats = data["statistics"]
+        if not isinstance(stats.get("cases"), list):
+            raise FixtureError("baseline statistics must carry a 'cases' list")
+        return stats
+    if isinstance(data, dict) and isinstance(data.get("cases"), list) and "suite_pass_rate" in data:
+        return data
+    if isinstance(data, dict) and isinstance(data.get("report"), dict):
+        return summarize_runs([data["report"]])
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        return summarize_runs([data])
+    raise FixtureError("baseline file carries neither statistics nor a run report")
+
+
+def render_statistics_markdown(
+    stats: dict[str, Any],
+    gate: dict[str, Any] | None = None,
+    paired: dict[str, Any] | None = None,
+) -> str:
+    lines = ["## Multi-run statistics", ""]
+    if stats.get("single_run"):
+        lines.append(
+            "- Single run (N=1): statistics are reported for transparency; "
+            "the gate is the legacy single-run gate."
+        )
+    lines.append(f"- Runs pooled: {stats['runs']} (Wilson z={stats['z']})")
+    lines.append(f"- Suite pass rate: {stats['suite_pass_rate']}")
+    lines.append(f"- Suite Wilson lower bound (weighted): {stats['suite_lower']}")
+    if stats.get("noncritical_lower") is not None:
+        lines.append(f"- Non-critical Wilson lower bound (weighted): {stats['noncritical_lower']}")
+    unstable = ", ".join(stats["unstable"]) if stats["unstable"] else "(none)"
+    lines.append(f"- Unstable cases: {unstable}")
+    if gate is not None:
+        verdict = "PASS" if gate["passed"] else "FAIL"
+        lines.append(
+            f"- Statistical gate (critical lower >= {gate['critical_lower']}, "
+            f"suite lower >= {gate['suite_lower']}): **{verdict}**"
+        )
+        for reason in gate["reasons"]:
+            lines.append(f"  - {reason}")
+    lines += [
+        "",
+        "| Case | Passes | Pass rate | Wilson interval | Verdict |",
+        "|---|---|---|---|---|",
+    ]
+    for case in stats["cases"]:
+        label = case["id"] + (" (critical)" if case["critical"] else "")
+        lines.append(
+            f"| {label} | {case['passes']}/{case['runs']} | {case['pass_rate']} "
+            f"| [{case['wilson_low']}, {case['wilson_high']}] | {case['verdict']} |"
+        )
+    if paired is not None:
+        lines += ["", "### Paired baseline comparison", ""]
+        for key in ("degraded", "improved", "inconclusive", "added", "removed"):
+            joined = ", ".join(paired[key]) if paired[key] else "(none)"
+            lines.append(f"- {key}: {joined}")
+        for entry in paired["per_case"]:
+            if entry["verdict"] != "inconclusive":
+                lines.append(
+                    f"- {entry['id']}: {entry['verdict']} "
+                    f"({entry['baseline_pass_rate']} -> {entry['current_pass_rate']}, "
+                    f"delta {entry['pass_rate_delta']})"
+                )
+    lines += [
+        "",
+        "Wilson intervals quantify sampling uncertainty over the observed "
+        "runs only; they do not prove the model's true pass probability.",
+    ]
+    return "\n".join(lines)
+
+
+def render_multi_markdown(
+    stats: dict[str, Any],
+    gate: dict[str, Any],
+    paired: dict[str, Any] | None = None,
+) -> str:
+    verdict = "PASS" if gate["passed"] else "FAIL"
+    lines = [
+        f"# Multi-run eval report: {stats['suite']}",
+        "",
+        f"- Runs: {stats['runs']}",
+        f"- Gate: **{verdict}**",
+        f"- Statistics content hash: `{stats['content_hash']}`",
+        "",
+        "## Per-run scores",
+        "",
+    ]
+    for index, run in enumerate(stats["per_run"], start=1):
+        lines.append(
+            f"- run {index}: score {run['score']} "
+            f"({run['passed']} passed, {run['failed']} failed, hash `{run['content_hash']}`)"
+        )
+    lines += ["", render_statistics_markdown(stats, gate, paired), ""]
+    lines.append("Replayed from recorded fixtures. No live model calls were made.")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def render_markdown(
@@ -647,12 +1121,26 @@ def render_markdown(
     return "\n".join(lines)
 
 
+def _apply_budget_overrides(data: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.max_p95_latency_ms is not None or args.max_total_cost is not None:
+        budgets = dict(data.get("budgets") or {})
+        if args.max_p95_latency_ms is not None:
+            budgets["max_p95_latency_ms"] = args.max_p95_latency_ms
+        if args.max_total_cost is not None:
+            budgets["max_total_cost"] = args.max_total_cost
+        data["budgets"] = budgets
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic AI evals harness")
     parser.add_argument("--fixtures", required=True, help="Fixture JSON path")
     parser.add_argument("--min-score", type=float, default=100.0)
     parser.add_argument("--sample-size", type=int, default=None)
-    parser.add_argument("--baseline", default=None, help="Baseline report JSON path")
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Baseline report JSON path (single-run diff; in multi-run mode, baseline statistics source)",
+    )
     parser.add_argument("--json-out", default=None)
     parser.add_argument("--md-out", default=None)
     parser.add_argument(
@@ -672,7 +1160,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--max-p95-latency-ms", type=float, default=None)
     parser.add_argument("--max-total-cost", type=float, default=None)
+    parser.add_argument(
+        "--extra-run-fixtures",
+        nargs="*",
+        default=[],
+        metavar="PATH",
+        help="Additional fixture files, one per extra run of the same suite (multi-run statistics)",
+    )
+    parser.add_argument(
+        "--baseline-stats",
+        default=None,
+        help="Baseline statistics JSON path for paired comparison (multi-run mode)",
+    )
+    parser.add_argument("--critical-lower", type=float, default=DEFAULT_CRITICAL_LOWER)
+    parser.add_argument("--suite-lower", type=float, default=DEFAULT_SUITE_LOWER)
+    parser.add_argument("--wilson-z", type=float, default=WILSON_Z_95)
     args = parser.parse_args(argv)
+    multi_mode = bool(args.extra_run_fixtures) or args.baseline_stats is not None
     try:
         data = json.loads(Path(args.fixtures).read_text(encoding="utf-8"))
         if args.record_out:
@@ -685,18 +1189,55 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.record_out).write_text(
                 json.dumps(envelope, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
-        if args.max_p95_latency_ms is not None or args.max_total_cost is not None:
-            budgets = dict(data.get("budgets") or {})
-            if args.max_p95_latency_ms is not None:
-                budgets["max_p95_latency_ms"] = args.max_p95_latency_ms
-            if args.max_total_cost is not None:
-                budgets["max_total_cost"] = args.max_total_cost
-            data["budgets"] = budgets
+        _apply_budget_overrides(data, args)
         recorded_store = None
         if args.recorded:
             recorded_store = load_recorded_store(
                 json.loads(Path(args.recorded).read_text(encoding="utf-8"))
             )
+        if multi_mode:
+            datasets = [data]
+            for extra_path in args.extra_run_fixtures:
+                extra = json.loads(Path(extra_path).read_text(encoding="utf-8"))
+                if not isinstance(extra, dict):
+                    raise FixtureError(f"extra run fixtures {extra_path!r} must be a JSON object")
+                _apply_budget_overrides(extra, args)
+                datasets.append(extra)
+            baseline_stats = None
+            baseline_path = args.baseline_stats or args.baseline
+            if baseline_path:
+                baseline_stats = load_baseline_stats(
+                    json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+                )
+            result = run_multi_evals(
+                datasets,
+                sample_size=args.sample_size,
+                replay=args.replay,
+                recorded_store=recorded_store,
+                min_score=args.min_score,
+                critical_lower=args.critical_lower,
+                suite_lower=args.suite_lower,
+                baseline_stats=baseline_stats,
+                z=args.wilson_z,
+            )
+            payload = {
+                "statistics": result["statistics"],
+                "gate": result["gate"],
+                "paired": result["paired"],
+                "runs": result["runs"],
+            }
+            if args.json_out:
+                Path(args.json_out).write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+            markdown = render_multi_markdown(
+                result["statistics"], result["gate"], result["paired"]
+            )
+            if args.md_out:
+                Path(args.md_out).write_text(markdown, encoding="utf-8")
+            else:
+                print(markdown)
+            return 0 if result["gate"]["passed"] else 1
         report = run_evals(
             data,
             sample_size=args.sample_size,

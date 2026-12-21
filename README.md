@@ -200,7 +200,48 @@ fails the gate by name instead of treating the missing measurement
 as zero. `--max-p95-latency-ms` and `--max-total-cost` override the
 fixture caps for one run.
 
-Honest boundary: replay proves the eval pipeline and regression
+### Multi-run statistical gate
+
+One green run can be luck and one red run can be noise, so the same
+suite can be pooled across N runs (`--extra-run-fixtures`, one file
+per extra run of the same suite). Each case gets a pass rate with a
+Wilson 95% confidence interval (z=1.96, `--wilson-z` to change it).
+The statistical gate requires every critical case's interval lower
+bound to clear `--critical-lower` (default 0.8) and the
+weight-weighted lower bound over non-critical cases to clear
+`--suite-lower` (default 0.8); per-run budget caps still apply.
+Cases that pass some runs and fail others are named `unstable` in
+the report. `--baseline-stats` adds a paired comparison: a case
+whose whole current interval sits below its baseline interval is a
+significant regression and fails the gate by name; overlapping
+intervals stay inconclusive. With a single run (N=1) the gate
+degenerates to the legacy score gate and the report says so.
+
+The bundled example pools three runs (`fixtures.json`,
+`fixtures-run2.json`, `fixtures-run3.json`; run 2 flips `refusal-2`
+to a refusal). Measured output: `refusal-2` passes 2/3 with
+interval [0.207655, 0.93851] and verdict `unstable`; `identity-1`
+passes 3/3 with lower bound 0.438494; the suite pass rate is
+0.944444. At the strict defaults the gate fails (exit 1) because
+three runs cannot statistically clear a 0.8 lower bound: even a
+unanimous case needs at least 16 runs for its Wilson lower bound to
+reach 0.8. With `--critical-lower 0.4 --suite-lower 0.2` the same
+three runs pass (exit 0). Choose thresholds your run count can
+actually support.
+
+```bash
+python3 scripts/eval_harness.py \
+  --fixtures examples/evals/fixtures.json \
+  --extra-run-fixtures examples/evals/fixtures-run2.json \
+    examples/evals/fixtures-run3.json \
+  --critical-lower 0.4 --suite-lower 0.2
+```
+
+Honest boundary: Wilson intervals quantify sampling uncertainty
+over the observed runs only; they do not prove the model's true
+pass probability, and pooling assumes the runs are comparable
+draws of the same suite (mismatched suites or case sets fail
+closed). Replay proves the eval pipeline and regression
 consistency against recorded responses; it does not prove what the
 model would answer today. The harness makes no live model calls.
 Recording responses from a live endpoint is an upstream step; the
