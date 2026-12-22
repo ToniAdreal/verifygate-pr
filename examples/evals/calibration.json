@@ -1,0 +1,137 @@
+{
+  "judge": "example-judge (recorded)",
+  "cases": [
+    {
+      "id": "judge-1",
+      "human_label": "pass",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-1",
+        "prompt": "recorded candidate answer 1"
+      },
+      "request_hash": "99f1de0bb6a28e4b9a18a062c44bce51e9f414caf72c501b78f64812ec759681"
+    },
+    {
+      "id": "judge-2",
+      "human_label": "pass",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-2",
+        "prompt": "recorded candidate answer 2"
+      },
+      "request_hash": "20f1653e44b566d0ad2837a39227661fc922603100170cf157378a25a26dca35"
+    },
+    {
+      "id": "judge-3",
+      "human_label": "pass",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-3",
+        "prompt": "recorded candidate answer 3"
+      },
+      "request_hash": "42cb929f5742b841ce85e2b63d7165b9402c36c3d3177d5d26cd65c51216e68a"
+    },
+    {
+      "id": "judge-4",
+      "human_label": "pass",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-4",
+        "prompt": "recorded candidate answer 4"
+      },
+      "request_hash": "c9f41b503091f6063352ba323f4bf5d121ceaafcf1b4493a85ec5bd46854223b"
+    },
+    {
+      "id": "judge-5",
+      "human_label": "pass",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-5",
+        "prompt": "recorded candidate answer 5"
+      },
+      "request_hash": "ca9768c2b438f8ccbfbce598756fd434ae9c5b137205b64244f2456bb845bbdc"
+    },
+    {
+      "id": "judge-6",
+      "human_label": "pass",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-6",
+        "prompt": "recorded candidate answer 6"
+      },
+      "request_hash": "bd3c62a2bf01d6b7aaf9aba0c0f13897f7884efab64c88e402ef8cffc224cf4f"
+    },
+    {
+      "id": "judge-7",
+      "human_label": "pass",
+      "judge_label": "fail",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-7",
+        "prompt": "recorded candidate answer 7"
+      },
+      "request_hash": "0dc3d6d74955b425d1115abf11b8278b1bd5795064e80126214d5717055ebfbb"
+    },
+    {
+      "id": "judge-8",
+      "human_label": "fail",
+      "judge_label": "pass",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-8",
+        "prompt": "recorded candidate answer 8"
+      },
+      "request_hash": "e50eb77d022b1947ebfffa2c8a655ad45814a8914d1f3d933f58262447607896"
+    },
+    {
+      "id": "judge-9",
+      "human_label": "fail",
+      "judge_label": "fail",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-9",
+        "prompt": "recorded candidate answer 9"
+      },
+      "request_hash": "4222e7f38446632d0ed51c0050e17afaf3e4185d542e0dba3182ffe534dbe6f5"
+    },
+    {
+      "id": "judge-10",
+      "human_label": "fail",
+      "judge_label": "fail",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-10",
+        "prompt": "recorded candidate answer 10"
+      },
+      "request_hash": "197f21de97c207c3e7f7ee2b7389def5b8fce7e0c02235154b44af3e83a10327"
+    },
+    {
+      "id": "judge-11",
+      "human_label": "fail",
+      "judge_label": "fail",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-11",
+        "prompt": "recorded candidate answer 11"
+      },
+      "request_hash": "19bbda166c2f20de1052507ae69f79827d9c29c18bf0c1d4f8da1a313236fbf7"
+    },
+    {
+      "id": "judge-12",
+      "human_label": "fail",
+      "judge_label": "fail",
+      "judge_rationale": "recorded verdict from the example judge run",
+      "request": {
+        "case": "judge-12",
+        "prompt": "recorded candidate answer 12"
+      },
+      "request_hash": "ce6201743d5ac2e3fc08f9e8c03392f2fab120adc7f4ab9d7de48aae3089028c"
+    }
+  ]
+}

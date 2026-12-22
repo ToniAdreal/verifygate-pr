@@ -237,6 +237,42 @@ python3 scripts/eval_harness.py \
   --critical-lower 0.4 --suite-lower 0.2
 ```
 
+### LLM-as-judge calibration gate
+
+Judge scores are only worth gating on after the judge has been
+shown to agree with human labels. `--calibration` scores recorded
+judge verdicts against a human-labelled dataset (case id, human
+label, recorded judge label and rationale; an optional request is
+hash-checked with the same sha256-of-canonical-JSON discipline as
+recorded replay, so a verdict cannot be re-attached to a different
+request). The report gives the agreement rate, Cohen's kappa
+(multi-label; agreement corrected for the label marginals, so a
+judge that always says "pass" scores kappa near 0 however high its
+raw agreement), the full confusion matrix, and per-label
+precision/recall. The calibration gate requires kappa, agreement,
+and sample-size floors (`--min-kappa 0.6`, `--min-agreement 0.8`,
+`--min-calibration-samples 10` by default, all inclusive); too few
+human labels fails closed, and failures name the worst labels by
+recall. `--calibration-baseline` adds drift against the previous
+calibration (kappa/agreement deltas and per-label recall deltas).
+Calibration can run alone or alongside a fixture run, in which
+case both gates must pass.
+
+The bundled example (`examples/evals/calibration.json`, 12 recorded
+verdicts) measures agreement 0.833333 (10/12) and kappa 0.657143,
+passing the default gate; `pass` recall is 0.857143 and `fail`
+recall is 0.8.
+
+```bash
+python3 scripts/eval_harness.py \
+  --calibration examples/evals/calibration.json
+```
+
+Honest boundary: calibration proves agreement between the recorded
+judge verdicts and this batch of human labels. It does not prove
+the human labels themselves are correct, and only recorded
+verdicts are read: no judge model is called.
+
 Honest boundary: Wilson intervals quantify sampling uncertainty
 over the observed runs only; they do not prove the model's true
 pass probability, and pooling assumes the runs are comparable

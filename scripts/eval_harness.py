@@ -24,6 +24,11 @@ Three regression-safety layers sit on top of the per-case checks:
   a paired comparison against a baseline names cases whose interval
   moved entirely below the baseline interval. A single run (N=1)
   degenerates to the legacy score gate and says so in the report.
+- LLM-as-judge calibration: recorded judge verdicts are scored
+  against human labels (agreement rate, Cohen's kappa, per-label
+  confusion / precision / recall) and gated on kappa, agreement,
+  and sample-size floors before judge scores are trusted. Only
+  recorded verdicts are read; no judge model is called.
 
 Honest boundary: replay proves the eval pipeline and regression
 consistency against recorded responses. It does not prove what the
@@ -961,6 +966,336 @@ def load_baseline_stats(data: Any) -> dict[str, Any]:
     raise FixtureError("baseline file carries neither statistics nor a run report")
 
 
+DEFAULT_MIN_KAPPA = 0.6
+DEFAULT_MIN_AGREEMENT = 0.8
+DEFAULT_MIN_CALIBRATION_SAMPLES = 10
+CALIBRATION_CASE_KEYS = ("id", "human_label", "judge_label", "judge_rationale", "request", "request_hash")
+
+
+def validate_calibration_dataset(data: Any) -> dict[str, Any]:
+    """Validate a judge-calibration dataset. Fail closed.
+
+    Shape: ``{"judge": <optional name>, "cases": [{"id",
+    "human_label", "judge_label", optional "judge_rationale",
+    optional "request" / "request_hash"}]}``. When a case carries a
+    ``request``, its hash follows the recorded-response discipline
+    (sha256 of canonical JSON); a declared ``request_hash`` that
+    disagrees with the request is rejected, so a verdict can never
+    be silently re-attached to a different request. Labels are
+    arbitrary non-empty strings (binary or multi-label).
+    """
+    if not isinstance(data, dict):
+        raise FixtureError("calibration root must be a JSON object")
+    judge = data.get("judge")
+    if judge is not None and (not isinstance(judge, str) or not judge):
+        raise FixtureError("calibration 'judge' must be a non-empty string when present")
+    cases = data.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise FixtureError("calibration must carry a non-empty 'cases' list")
+    seen: set[str] = set()
+    for case in cases:
+        if not isinstance(case, dict):
+            raise FixtureError("each calibration case must be an object")
+        for key in case:
+            if key not in CALIBRATION_CASE_KEYS:
+                raise FixtureError(f"calibration case: unknown key {key!r}")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id:
+            raise FixtureError("each calibration case needs a non-empty string 'id'")
+        if case_id in seen:
+            raise FixtureError(f"duplicate calibration case id {case_id!r}")
+        seen.add(case_id)
+        for field in ("human_label", "judge_label"):
+            value = case.get(field)
+            if not isinstance(value, str) or not value:
+                raise FixtureError(
+                    f"calibration case {case_id!r}: {field!r} must be a non-empty string"
+                )
+        rationale = case.get("judge_rationale")
+        if rationale is not None and not isinstance(rationale, str):
+            raise FixtureError(
+                f"calibration case {case_id!r}: 'judge_rationale' must be a string"
+            )
+        declared = case.get("request_hash")
+        if declared is not None and (
+            not isinstance(declared, str)
+            or len(declared) != 64
+            or any(ch not in "0123456789abcdef" for ch in declared)
+        ):
+            raise FixtureError(
+                f"calibration case {case_id!r}: 'request_hash' is not a sha256 request hash"
+            )
+        if "request" in case and declared is not None:
+            if request_hash(case["request"]) != declared:
+                raise FixtureError(
+                    f"calibration case {case_id!r}: request_hash does not match request"
+                )
+    return data
+
+
+def cohens_kappa(confusion: dict[str, dict[str, int]], labels: list[str]) -> float:
+    """Cohen's kappa from a human-row / judge-column confusion matrix.
+
+    kappa = (po - pe) / (1 - pe), where po is observed agreement and
+    pe is the agreement expected from the two marginal label
+    distributions. Perfect agreement on a single label (pe == 1)
+    is defined as kappa 1.0.
+    """
+    total = sum(confusion[h][j] for h in labels for j in labels)
+    if total < 1:
+        raise FixtureError("cohens_kappa: confusion matrix carries no cases")
+    observed = sum(confusion[label][label] for label in labels) / total
+    expected = 0.0
+    for label in labels:
+        human_marginal = sum(confusion[label][j] for j in labels)
+        judge_marginal = sum(confusion[h][label] for h in labels)
+        expected += (human_marginal / total) * (judge_marginal / total)
+    if expected >= 1.0:
+        return 1.0 if observed >= 1.0 else 0.0
+    return (observed - expected) / (1.0 - expected)
+
+
+def compute_calibration(data: dict[str, Any]) -> dict[str, Any]:
+    """Score recorded judge verdicts against human labels.
+
+    Returns agreement rate, Cohen's kappa, the full confusion matrix
+    (human rows, judge columns, zero-filled over the sorted label
+    set), and per-label support / predicted / precision / recall /
+    F1. Precision or recall is ``None`` when its denominator is
+    zero rather than a fabricated 0 or 1. The result carries a
+    content hash like every other report in this harness.
+    """
+    validate_calibration_dataset(data)
+    cases = data["cases"]
+    labels = sorted({c["human_label"] for c in cases} | {c["judge_label"] for c in cases})
+    confusion: dict[str, dict[str, int]] = {
+        human: {judge: 0 for judge in labels} for human in labels
+    }
+    disagreements: list[str] = []
+    for case in cases:
+        confusion[case["human_label"]][case["judge_label"]] += 1
+        if case["human_label"] != case["judge_label"]:
+            disagreements.append(case["id"])
+    total = len(cases)
+    agreed = total - len(disagreements)
+    per_label: dict[str, dict[str, Any]] = {}
+    for label in labels:
+        support = sum(confusion[label][j] for j in labels)
+        predicted = sum(confusion[h][label] for h in labels)
+        true_positive = confusion[label][label]
+        precision = round(true_positive / predicted, 6) if predicted else None
+        recall = round(true_positive / support, 6) if support else None
+        if precision is None or recall is None or precision + recall == 0:
+            f1 = None if (precision is None or recall is None) else 0.0
+        else:
+            f1 = round(2 * precision * recall / (precision + recall), 6)
+        per_label[label] = {
+            "support": support,
+            "predicted": predicted,
+            "true_positive": true_positive,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+        }
+    # Worst labels first: lowest recall, then lowest precision;
+    # a label never seen by humans (recall None) ranks last.
+    worst_labels = sorted(
+        labels,
+        key=lambda label: (
+            per_label[label]["recall"] is None,
+            per_label[label]["recall"] if per_label[label]["recall"] is not None else 0.0,
+            per_label[label]["precision"] if per_label[label]["precision"] is not None else 0.0,
+            label,
+        ),
+    )
+    calibration: dict[str, Any] = {
+        "judge": data.get("judge"),
+        "samples": total,
+        "labels": labels,
+        "agreement": round(agreed / total, 6),
+        "agreed": agreed,
+        "disagreed": len(disagreements),
+        "disagreement_ids": sorted(disagreements),
+        "kappa": round(cohens_kappa(confusion, labels), 6),
+        "confusion": confusion,
+        "per_label": per_label,
+        "worst_labels": worst_labels,
+    }
+    calibration["content_hash"] = content_hash(calibration)
+    return calibration
+
+
+def evaluate_calibration_gate(
+    calibration: dict[str, Any],
+    min_kappa: float = DEFAULT_MIN_KAPPA,
+    min_agreement: float = DEFAULT_MIN_AGREEMENT,
+    min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
+) -> dict[str, Any]:
+    """Gate judge trust on kappa, agreement, and sample-size floors.
+
+    All three floors are inclusive (exactly at a floor passes).
+    Too few samples fails closed by name: a kappa computed on a
+    handful of labels is not evidence the judge can be trusted.
+    Failures name the worst labels (lowest human-label recall) so
+    the fix targets the label the judge actually misses.
+    """
+    if not _is_number(min_kappa) or not math.isfinite(float(min_kappa)) or not -1.0 <= float(min_kappa) <= 1.0:
+        raise FixtureError("min_kappa must be a number in [-1, 1]")
+    min_agreement = _validate_lower_threshold("min_agreement", min_agreement)
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+        raise FixtureError("min_samples must be a positive integer")
+    min_kappa = float(min_kappa)
+    reasons: list[str] = []
+    if calibration["samples"] < min_samples:
+        reasons.append(
+            f"calibration samples {calibration['samples']} below minimum {min_samples}: "
+            "too few human labels to trust the judge"
+        )
+    if calibration["kappa"] < min_kappa:
+        reasons.append(
+            f"judge Cohen's kappa {calibration['kappa']} below {min_kappa}"
+        )
+    if calibration["agreement"] < min_agreement:
+        reasons.append(
+            f"judge agreement {calibration['agreement']} below {min_agreement} "
+            f"({calibration['agreed']}/{calibration['samples']} labels match)"
+        )
+    if reasons:
+        worst = [
+            label
+            for label in calibration["worst_labels"]
+            if calibration["per_label"][label]["recall"] is not None
+            and calibration["per_label"][label]["recall"] < 1.0
+        ][:3]
+        for label in worst:
+            entry = calibration["per_label"][label]
+            reasons.append(
+                f"worst label {label!r}: recall {entry['recall']} "
+                f"({entry['true_positive']}/{entry['support']} human-labelled cases caught), "
+                f"precision {entry['precision']}"
+            )
+    return {
+        "passed": not reasons,
+        "min_kappa": min_kappa,
+        "min_agreement": min_agreement,
+        "min_samples": min_samples,
+        "reasons": reasons,
+    }
+
+
+def load_calibration_baseline(data: Any) -> dict[str, Any]:
+    """Load a baseline calibration from a saved payload.
+
+    Accepts a payload carrying ``{"calibration": {...}}``, a bare
+    calibration result, or a raw calibration dataset (scored on
+    load). Anything else fails closed.
+    """
+    if isinstance(data, dict) and isinstance(data.get("calibration"), dict):
+        calibration = data["calibration"]
+    elif isinstance(data, dict) and "kappa" in data and "confusion" in data:
+        calibration = data
+    elif isinstance(data, dict) and isinstance(data.get("cases"), list):
+        return compute_calibration(data)
+    else:
+        raise FixtureError("calibration baseline carries neither a calibration nor a dataset")
+    for field in ("samples", "agreement", "kappa", "per_label"):
+        if field not in calibration:
+            raise FixtureError(f"calibration baseline is missing {field!r}")
+    return calibration
+
+
+def compare_calibration(
+    current: dict[str, Any], baseline: dict[str, Any]
+) -> dict[str, Any]:
+    """Drift of a calibration against the previous baseline.
+
+    Reports kappa / agreement deltas and per-label recall deltas
+    over the union of labels; a label absent on one side reports a
+    ``None`` delta rather than a fabricated movement.
+    """
+    labels = sorted(set(current["per_label"]) | set(baseline["per_label"]))
+    recall_deltas: dict[str, float | None] = {}
+    for label in labels:
+        cur = current["per_label"].get(label, {}).get("recall")
+        base = baseline["per_label"].get(label, {}).get("recall")
+        recall_deltas[label] = (
+            round(cur - base, 6) if cur is not None and base is not None else None
+        )
+    return {
+        "kappa_delta": round(current["kappa"] - baseline["kappa"], 6),
+        "agreement_delta": round(current["agreement"] - baseline["agreement"], 6),
+        "samples_delta": current["samples"] - baseline["samples"],
+        "recall_deltas": recall_deltas,
+        "added_labels": sorted(set(current["per_label"]) - set(baseline["per_label"])),
+        "removed_labels": sorted(set(baseline["per_label"]) - set(current["per_label"])),
+    }
+
+
+def render_calibration_markdown(
+    calibration: dict[str, Any],
+    gate: dict[str, Any] | None = None,
+    drift: dict[str, Any] | None = None,
+) -> str:
+    lines = ["## LLM-as-judge calibration", ""]
+    if calibration.get("judge"):
+        lines.append(f"- Judge: {calibration['judge']} (recorded verdicts; no live judge call)")
+    lines.append(f"- Samples: {calibration['samples']} human-labelled cases")
+    lines.append(
+        f"- Agreement: {calibration['agreement']} "
+        f"({calibration['agreed']}/{calibration['samples']} labels match)"
+    )
+    lines.append(f"- Cohen's kappa: {calibration['kappa']}")
+    if gate is not None:
+        verdict = "PASS" if gate["passed"] else "FAIL"
+        lines.append(
+            f"- Calibration gate (kappa >= {gate['min_kappa']}, "
+            f"agreement >= {gate['min_agreement']}, "
+            f"samples >= {gate['min_samples']}): **{verdict}**"
+        )
+        for reason in gate["reasons"]:
+            lines.append(f"  - {reason}")
+    labels = calibration["labels"]
+    lines += ["", "Confusion matrix (rows: human label, columns: judge label):", ""]
+    lines.append("| Human \\ Judge | " + " | ".join(labels) + " |")
+    lines.append("|---|" + "---|" * len(labels))
+    for human in labels:
+        row = " | ".join(str(calibration["confusion"][human][judge]) for judge in labels)
+        lines.append(f"| {human} | {row} |")
+    lines += [
+        "",
+        "| Label | Support | Predicted | Precision | Recall | F1 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for label in labels:
+        entry = calibration["per_label"][label]
+        lines.append(
+            f"| {label} | {entry['support']} | {entry['predicted']} "
+            f"| {entry['precision']} | {entry['recall']} | {entry['f1']} |"
+        )
+    if drift is not None:
+        lines += [
+            "",
+            "### Drift vs previous calibration baseline",
+            "",
+            f"- Kappa delta: {drift['kappa_delta']}",
+            f"- Agreement delta: {drift['agreement_delta']}",
+            f"- Samples delta: {drift['samples_delta']}",
+        ]
+        for label in sorted(drift["recall_deltas"]):
+            lines.append(f"- Recall delta {label!r}: {drift['recall_deltas'][label]}")
+        if drift["added_labels"]:
+            lines.append(f"- Added labels: {', '.join(drift['added_labels'])}")
+        if drift["removed_labels"]:
+            lines.append(f"- Removed labels: {', '.join(drift['removed_labels'])}")
+    lines += [
+        "",
+        "Calibration proves agreement between the recorded judge verdicts "
+        "and this batch of human labels; it does not prove the human "
+        "labels themselves are correct.",
+    ]
+    return "\n".join(lines)
+
+
 def render_statistics_markdown(
     stats: dict[str, Any],
     gate: dict[str, Any] | None = None,
@@ -1133,7 +1468,7 @@ def _apply_budget_overrides(data: dict[str, Any], args: argparse.Namespace) -> N
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic AI evals harness")
-    parser.add_argument("--fixtures", required=True, help="Fixture JSON path")
+    parser.add_argument("--fixtures", default=None, help="Fixture JSON path (optional with --calibration)")
     parser.add_argument("--min-score", type=float, default=100.0)
     parser.add_argument("--sample-size", type=int, default=None)
     parser.add_argument(
@@ -1175,9 +1510,68 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--critical-lower", type=float, default=DEFAULT_CRITICAL_LOWER)
     parser.add_argument("--suite-lower", type=float, default=DEFAULT_SUITE_LOWER)
     parser.add_argument("--wilson-z", type=float, default=WILSON_Z_95)
+    parser.add_argument(
+        "--calibration",
+        default=None,
+        help="LLM-as-judge calibration dataset JSON path (recorded verdicts vs human labels)",
+    )
+    parser.add_argument(
+        "--calibration-baseline",
+        default=None,
+        help="Previous calibration payload/dataset JSON path for drift comparison",
+    )
+    parser.add_argument("--min-kappa", type=float, default=DEFAULT_MIN_KAPPA)
+    parser.add_argument("--min-agreement", type=float, default=DEFAULT_MIN_AGREEMENT)
+    parser.add_argument(
+        "--min-calibration-samples", type=int, default=DEFAULT_MIN_CALIBRATION_SAMPLES
+    )
     args = parser.parse_args(argv)
+    if args.fixtures is None and args.calibration is None:
+        parser.error("--fixtures is required unless --calibration is given")
+    if args.calibration_baseline is not None and args.calibration is None:
+        parser.error("--calibration-baseline requires --calibration")
     multi_mode = bool(args.extra_run_fixtures) or args.baseline_stats is not None
+    calibration = None
+    calibration_gate = None
+    calibration_drift = None
     try:
+        if args.calibration is not None:
+            calibration = compute_calibration(
+                json.loads(Path(args.calibration).read_text(encoding="utf-8"))
+            )
+            calibration_gate = evaluate_calibration_gate(
+                calibration,
+                min_kappa=args.min_kappa,
+                min_agreement=args.min_agreement,
+                min_samples=args.min_calibration_samples,
+            )
+            if args.calibration_baseline is not None:
+                calibration_drift = compare_calibration(
+                    calibration,
+                    load_calibration_baseline(
+                        json.loads(
+                            Path(args.calibration_baseline).read_text(encoding="utf-8")
+                        )
+                    ),
+                )
+        if args.fixtures is None:
+            payload = {
+                "calibration": calibration,
+                "calibration_gate": calibration_gate,
+                "calibration_drift": calibration_drift,
+            }
+            if args.json_out:
+                Path(args.json_out).write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+            markdown = render_calibration_markdown(
+                calibration, calibration_gate, calibration_drift
+            ) + "\n"
+            if args.md_out:
+                Path(args.md_out).write_text(markdown, encoding="utf-8")
+            else:
+                print(markdown)
+            return 0 if calibration_gate["passed"] else 1
         data = json.loads(Path(args.fixtures).read_text(encoding="utf-8"))
         if args.record_out:
             store = build_recorded_store(data)
@@ -1225,6 +1619,9 @@ def main(argv: list[str] | None = None) -> int:
                 "gate": result["gate"],
                 "paired": result["paired"],
                 "runs": result["runs"],
+                "calibration": calibration,
+                "calibration_gate": calibration_gate,
+                "calibration_drift": calibration_drift,
             }
             if args.json_out:
                 Path(args.json_out).write_text(
@@ -1233,11 +1630,15 @@ def main(argv: list[str] | None = None) -> int:
             markdown = render_multi_markdown(
                 result["statistics"], result["gate"], result["paired"]
             )
+            if calibration is not None:
+                markdown += "\n" + render_calibration_markdown(
+                    calibration, calibration_gate, calibration_drift
+                ) + "\n"
             if args.md_out:
                 Path(args.md_out).write_text(markdown, encoding="utf-8")
             else:
                 print(markdown)
-            return 0 if result["gate"]["passed"] else 1
+            return 0 if result["gate"]["passed"] and (calibration_gate is None or calibration_gate["passed"]) else 1
         report = run_evals(
             data,
             sample_size=args.sample_size,
@@ -1256,17 +1657,28 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, json.JSONDecodeError, KeyError) as exc:
             print(f"eval harness: malformed baseline: {exc}", file=sys.stderr)
             return 2
-    payload = {"report": report, "gate": gate, "diff": diff}
+    payload = {
+        "report": report,
+        "gate": gate,
+        "diff": diff,
+        "calibration": calibration,
+        "calibration_gate": calibration_gate,
+        "calibration_drift": calibration_drift,
+    }
     if args.json_out:
         Path(args.json_out).write_text(
             json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
     markdown = render_markdown(report, gate, diff)
+    if calibration is not None:
+        markdown += "\n" + render_calibration_markdown(
+            calibration, calibration_gate, calibration_drift
+        ) + "\n"
     if args.md_out:
         Path(args.md_out).write_text(markdown, encoding="utf-8")
     else:
         print(markdown)
-    return 0 if gate["passed"] else 1
+    return 0 if gate["passed"] and (calibration_gate is None or calibration_gate["passed"]) else 1
 
 
 if __name__ == "__main__":
