@@ -273,6 +273,49 @@ judge verdicts and this batch of human labels. It does not prove
 the human labels themselves are correct, and only recorded
 verdicts are read: no judge model is called.
 
+### Slice-based metrics and the worst-slice gate
+
+An aggregate score can hide a broken capability segment: 17 green
+core cases and a refusal slice passing 1 of 3 still score 90. Cases
+therefore carry author-labelled `tags` (a list of non-empty
+strings, deduplicated and sorted; malformed tags fail closed, and
+the name `untagged` is reserved). Each tag is a slice with its own
+sample size, pass rate, and Wilson interval in the JSON and
+Markdown reports; a case with several tags counts toward each of
+its slices, and cases with no tags form the `untagged` slice. The
+worst-slice gate requires every slice with at least
+`--min-slice-samples` samples (default 3) to clear
+`--min-slice-pass-rate` (default 0.8, inclusive), even when the
+aggregate score clears `--min-score`. Slices below the sample
+floor are named in the report as not adjudicated, with their pass
+rate shown, instead of failing CI on noise or disappearing.
+Baseline comparisons add slice drift: per-slice pass-rate deltas
+plus added/removed slices. In multi-run mode the slice metrics
+pool across runs, so a slice sample size counts case-runs, not
+distinct cases, and the same gate judges the pooled rates.
+
+The bundled examples tag their cases `identity`,
+`structured-output`, `latency`, and `refusal`. Pooling the three
+example runs gives a `refusal` slice of 5/6 (pass rate 0.833333,
+Wilson interval [0.436491, 0.969947]) as the worst slice, clearing
+the default 0.8 floor, while the other three slices pool to 3/3.
+Run 2 alone shows the gate biting: its aggregate score is 83.33,
+but with `--min-slice-samples 2` the `refusal` slice (1/2, pass
+rate 0.5) is adjudicated and fails the run (exit 1) even at
+`--min-score 80`.
+
+```bash
+python3 scripts/eval_harness.py \
+  --fixtures examples/evals/fixtures-run2.json \
+  --min-score 80 --min-slice-samples 2
+```
+
+Honest boundary: slices are only as meaningful as the tags the
+case author wrote. The harness does not cluster cases or discover
+segments automatically, a slice below the sample floor is reported
+but not adjudicated, and overlapping tags mean slice sample sizes
+can sum to more than the case count.
+
 Honest boundary: Wilson intervals quantify sampling uncertainty
 over the observed runs only; they do not prove the model's true
 pass probability, and pooling assumes the runs are comparable

@@ -173,9 +173,15 @@ class StatisticalGateTests(unittest.TestCase):
         self.assertEqual(stats["noncritical_lower"], expected)
         self.assertEqual(stats["suite_pass_rate"], round((3 * 20 + 10) / 80, 6))
         # Boundary: threshold exactly at the bound passes (inclusive).
-        gate = eh.evaluate_statistical_gate(stats, suite_lower=expected)
+        # The pooled untagged slice passes 30/40 = 0.75, so the slice
+        # floor is relaxed to isolate the weighted-bound behavior.
+        gate = eh.evaluate_statistical_gate(
+            stats, suite_lower=expected, min_slice_pass_rate=0.0
+        )
         self.assertTrue(gate["passed"], gate["reasons"])
-        over = eh.evaluate_statistical_gate(stats, suite_lower=expected + 0.01)
+        over = eh.evaluate_statistical_gate(
+            stats, suite_lower=expected + 0.01, min_slice_pass_rate=0.0
+        )
         self.assertFalse(over["passed"])
         self.assertTrue(any("light" in r for r in over["reasons"]))
 
@@ -330,6 +336,8 @@ class CliMultiRunTests(unittest.TestCase):
             payload = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(payload["statistics"]["runs"], 2)
             self.assertEqual(payload["statistics"]["unstable"], ["identity-1"])
+            # Relaxed statistical bounds pass; the slice floor is
+            # relaxed too (pooled untagged slice passes 3/4 = 0.75).
             self.assertEqual(
                 eh.main(
                     [
@@ -337,6 +345,7 @@ class CliMultiRunTests(unittest.TestCase):
                         "--extra-run-fixtures", str(run2),
                         "--critical-lower", "0.0",
                         "--suite-lower", "0.0",
+                        "--min-slice-pass-rate", "0.0",
                     ]
                 ),
                 0,

@@ -29,6 +29,14 @@ Three regression-safety layers sit on top of the per-case checks:
   confusion / precision / recall) and gated on kappa, agreement,
   and sample-size floors before judge scores are trusted. Only
   recorded verdicts are read; no judge model is called.
+- Slice-based metrics: cases carry author-labelled ``tags``; each
+  tag is a capability slice with its own pass rate and Wilson
+  interval, and a worst-slice gate fails the run when an
+  adequately sampled slice drops below its pass-rate floor, so an
+  aggregate score cannot hide a broken capability segment. Slices
+  below the minimum sample size are reported by name but not
+  adjudicated; untagged cases form their own ``untagged`` slice.
+  Slices are author-labelled, never auto-clustered.
 
 Honest boundary: replay proves the eval pipeline and regression
 consistency against recorded responses. It does not prove what the
@@ -65,9 +73,58 @@ REFUSAL_MARKERS = (
 KNOWN_KINDS = ("identity", "schema", "latency", "refusal")
 JSON_TYPES = ("string", "number", "boolean", "object", "array", "null")
 
+UNTAGGED_SLICE = "untagged"
+DEFAULT_MIN_SLICE_PASS_RATE = 0.8
+DEFAULT_MIN_SLICE_SAMPLES = 3
+
 
 class FixtureError(ValueError):
     """Raised when a fixture file is malformed. Fail closed."""
+
+
+def normalize_tags(case_id: str, tags: Any) -> list[str]:
+    """Validate and normalize a case's author-labelled slice tags.
+
+    Tags must be a list of non-empty strings; surrounding whitespace
+    is stripped, duplicates collapse, and the result is sorted so
+    reports are deterministic regardless of authoring order. The
+    name ``untagged`` is reserved for the bucket that collects
+    cases with no tags, so an author tag cannot silently merge
+    into it. Anything malformed fails closed.
+    """
+    if not isinstance(tags, list):
+        raise FixtureError(f"case {case_id!r}: 'tags' must be a list of strings")
+    normalized: set[str] = set()
+    for tag in tags:
+        if not isinstance(tag, str) or not tag.strip():
+            raise FixtureError(
+                f"case {case_id!r}: each tag must be a non-empty string"
+            )
+        cleaned = tag.strip()
+        if cleaned == UNTAGGED_SLICE:
+            raise FixtureError(
+                f"case {case_id!r}: tag {UNTAGGED_SLICE!r} is reserved for "
+                "cases without tags"
+            )
+        normalized.add(cleaned)
+    return sorted(normalized)
+
+
+def case_tags(case: dict[str, Any]) -> list[str]:
+    """Normalized author tags for a case/result; ``[]`` when absent."""
+    if "tags" not in case or case["tags"] is None:
+        if case.get("tags") is None and "tags" in case:
+            raise FixtureError(
+                f"case {case.get('id')!r}: 'tags' must be a list of strings"
+            )
+        return []
+    return normalize_tags(str(case.get("id", "?")), case["tags"])
+
+
+def case_slices(case: dict[str, Any]) -> list[str]:
+    """Slices a case belongs to; untagged cases form one slice."""
+    tags = case_tags(case)
+    return tags if tags else [UNTAGGED_SLICE]
 
 
 def classify_refusal(content: str) -> dict[str, Any]:
@@ -273,6 +330,8 @@ def validate_fixtures(
         weight = case.get("weight", 1)
         if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
             raise FixtureError(f"case {case_id!r}: weight must be a positive number")
+        if "tags" in case:
+            normalize_tags(case_id, case["tags"])
         if isinstance(response, dict):
             latency = response.get("latency_ms")
             if latency is not None and (
@@ -491,6 +550,7 @@ def run_evals(
                 "passed": passed,
                 "critical": bool(case.get("critical", False)),
                 "weight": weight,
+                "tags": case_tags(case),
                 "detail": detail,
             }
         )
@@ -508,6 +568,7 @@ def run_evals(
         "failed": sum(1 for r in results if not r["passed"]),
         "score": score,
         "per_kind_scores": kind_scores,
+        "slices": compute_slice_metrics(results),
         "results": results,
         "budgets": compute_budgets(cases, data.get("budgets")),
         "replay": {
@@ -548,8 +609,19 @@ def _budget_reasons(report: dict[str, Any]) -> list[str]:
 
 
 def evaluate_gate(
-    report: dict[str, Any], min_score: float = 100.0
+    report: dict[str, Any],
+    min_score: float = 100.0,
+    min_slice_pass_rate: float = DEFAULT_MIN_SLICE_PASS_RATE,
+    min_slice_samples: int = DEFAULT_MIN_SLICE_SAMPLES,
 ) -> dict[str, Any]:
+    """Gate a single run: score, critical cases, budgets, slices.
+
+    The worst-slice gate runs even when the aggregate score clears
+    ``min_score``: an adequately sampled slice below
+    ``min_slice_pass_rate`` fails by name. Slice metrics are
+    recomputed from the results so a stale or hand-edited ``slices``
+    block in a saved report cannot weaken the gate.
+    """
     reasons: list[str] = []
     if report["score"] < min_score:
         reasons.append(f"score {report['score']} below threshold {min_score}")
@@ -557,7 +629,20 @@ def evaluate_gate(
         if result["critical"] and not result["passed"]:
             reasons.append(f"critical case {result['id']!r} failed")
     reasons.extend(_budget_reasons(report))
-    return {"passed": not reasons, "min_score": min_score, "reasons": reasons}
+    slice_gate = evaluate_slice_gate(
+        compute_slice_metrics(report["results"]),
+        min_pass_rate=min_slice_pass_rate,
+        min_samples=min_slice_samples,
+    )
+    reasons.extend(slice_gate["reasons"])
+    return {
+        "passed": not reasons,
+        "min_score": min_score,
+        "min_slice_pass_rate": slice_gate["min_pass_rate"],
+        "min_slice_samples": slice_gate["min_samples"],
+        "slice_gate": slice_gate,
+        "reasons": reasons,
+    }
 
 
 def diff_reports(
@@ -584,6 +669,9 @@ def diff_reports(
             diff["newly_failing"].append(case_id)
         else:
             diff["unchanged"].append(case_id)
+    diff["slice_drift"] = compare_slice_metrics(
+        _report_slice_metrics(current), _report_slice_metrics(baseline)
+    )
     return diff
 
 
@@ -621,6 +709,211 @@ def _validate_lower_threshold(name: str, value: Any) -> float:
     if not _is_number(value) or not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
         raise FixtureError(f"{name} must be a number in [0, 1]")
     return float(value)
+
+
+def _validate_slice_thresholds(
+    min_pass_rate: Any, min_samples: Any
+) -> tuple[float, int]:
+    rate = _validate_lower_threshold("min_slice_pass_rate", min_pass_rate)
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+        raise FixtureError("min_slice_samples must be a positive integer")
+    return rate, min_samples
+
+
+def _slice_metrics_from_entries(
+    entries: list[tuple[str, list[str], int, int]], z: float
+) -> dict[str, Any]:
+    """Aggregate (case_id, slices, passes, trials) into slice metrics.
+
+    A case with several tags contributes its outcome to every slice
+    it belongs to, so slice sample sizes can sum to more than the
+    case count; that overlap is the point of slice-based evaluation
+    and is stated in the report rather than normalized away.
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    for case_id, slices, passes, trials in entries:
+        for name in slices:
+            bucket = buckets.setdefault(
+                name, {"n": 0, "passed": 0, "case_ids": []}
+            )
+            bucket["n"] += trials
+            bucket["passed"] += passes
+            if case_id not in bucket["case_ids"]:
+                bucket["case_ids"].append(case_id)
+    slices: dict[str, dict[str, Any]] = {}
+    for name in sorted(buckets):
+        bucket = buckets[name]
+        low, high = wilson_interval(bucket["passed"], bucket["n"], z)
+        slices[name] = {
+            "n": bucket["n"],
+            "passed": bucket["passed"],
+            "failed": bucket["n"] - bucket["passed"],
+            "pass_rate": round(bucket["passed"] / bucket["n"], 6),
+            "wilson_low": round(low, 6),
+            "wilson_high": round(high, 6),
+            "case_ids": sorted(bucket["case_ids"]),
+        }
+    worst_slice = None
+    if slices:
+        # Lowest pass rate wins; ties break toward the larger sample
+        # (more evidence of breakage), then by name for determinism.
+        worst_slice = sorted(
+            slices,
+            key=lambda name: (
+                slices[name]["pass_rate"],
+                -slices[name]["n"],
+                name,
+            ),
+        )[0]
+    return {"z": float(z), "slices": slices, "worst_slice": worst_slice}
+
+
+def compute_slice_metrics(
+    results: list[dict[str, Any]], z: float = WILSON_Z_95
+) -> dict[str, Any]:
+    """Per-slice pass rates with Wilson intervals for one run.
+
+    ``results`` is a run report's result list; each result's author
+    tags name its slices and a result with no tags lands in the
+    ``untagged`` slice. Malformed results or tags fail closed.
+    """
+    if not isinstance(results, list) or not results:
+        raise FixtureError("slice metrics: results must be a non-empty list")
+    entries: list[tuple[str, list[str], int, int]] = []
+    for result in results:
+        if not isinstance(result, dict):
+            raise FixtureError("slice metrics: each result must be an object")
+        case_id = result.get("id")
+        if not isinstance(case_id, str) or not case_id:
+            raise FixtureError("slice metrics: each result needs a non-empty string 'id'")
+        if not isinstance(result.get("passed"), bool):
+            raise FixtureError(f"slice metrics: case {case_id!r} 'passed' must be a boolean")
+        entries.append(
+            (case_id, case_slices(result), 1 if result["passed"] else 0, 1)
+        )
+    return _slice_metrics_from_entries(entries, z)
+
+
+def _report_slice_metrics(report: dict[str, Any]) -> dict[str, Any]:
+    """Slice metrics for a saved report, recomputed from results.
+
+    Reports saved before slice metrics existed carry no ``slices``
+    block and their results carry no tags; recomputing puts every
+    case in ``untagged`` rather than failing the comparison.
+    """
+    if isinstance(report, dict) and isinstance(report.get("results"), list):
+        return compute_slice_metrics(report["results"])
+    raise FixtureError("slice metrics: report must carry a 'results' list")
+
+
+def _stats_slice_metrics(stats: dict[str, Any]) -> dict[str, Any]:
+    """Pooled slice metrics from multi-run statistics cases."""
+    slices = stats.get("slices")
+    if isinstance(slices, dict) and isinstance(slices.get("slices"), dict):
+        return slices
+    entries = []
+    for case in stats.get("cases", []):
+        entries.append(
+            (
+                case["id"],
+                case_slices(case),
+                int(case["passes"]),
+                int(case["runs"]),
+            )
+        )
+    if not entries:
+        raise FixtureError("slice metrics: statistics carry no cases")
+    return _slice_metrics_from_entries(entries, float(stats.get("z", WILSON_Z_95)))
+
+
+def evaluate_slice_gate(
+    slice_metrics: dict[str, Any],
+    min_pass_rate: float = DEFAULT_MIN_SLICE_PASS_RATE,
+    min_samples: int = DEFAULT_MIN_SLICE_SAMPLES,
+) -> dict[str, Any]:
+    """Worst-slice gate over computed slice metrics.
+
+    Every slice with at least ``min_samples`` samples must clear
+    ``min_pass_rate`` (inclusive: exactly at the floor passes).
+    Slices below the sample floor are named as insufficient and
+    reported but not adjudicated, so a two-case slice cannot fail
+    CI on noise and cannot hide either: it is printed by name.
+    """
+    rate, samples = _validate_slice_thresholds(min_pass_rate, min_samples)
+    if not isinstance(slice_metrics, dict) or not isinstance(
+        slice_metrics.get("slices"), dict
+    ):
+        raise FixtureError("slice gate: slice metrics must carry a 'slices' mapping")
+    adjudicated: list[str] = []
+    insufficient: list[dict[str, Any]] = []
+    failing: list[str] = []
+    reasons: list[str] = []
+    for name in sorted(slice_metrics["slices"]):
+        entry = slice_metrics["slices"][name]
+        if entry["n"] < samples:
+            insufficient.append(
+                {"slice": name, "n": entry["n"], "pass_rate": entry["pass_rate"]}
+            )
+            continue
+        adjudicated.append(name)
+        if entry["pass_rate"] < rate:
+            failing.append(name)
+            reasons.append(
+                f"worst-slice gate: slice {name!r} pass rate {entry['pass_rate']} "
+                f"below {rate} ({entry['passed']}/{entry['n']} passed, "
+                f"Wilson interval [{entry['wilson_low']}, {entry['wilson_high']}])"
+            )
+    return {
+        "passed": not reasons,
+        "min_pass_rate": rate,
+        "min_samples": samples,
+        "worst_slice": slice_metrics.get("worst_slice"),
+        "adjudicated": adjudicated,
+        "insufficient": insufficient,
+        "failing": failing,
+        "reasons": reasons,
+    }
+
+
+def compare_slice_metrics(
+    current: dict[str, Any], baseline: dict[str, Any]
+) -> dict[str, Any]:
+    """Slice drift against a baseline: per-slice pass-rate deltas.
+
+    A slice absent on one side reports a ``None`` delta rather than
+    a fabricated movement, and is named in ``added_slices`` /
+    ``removed_slices`` (same discipline as calibration drift).
+    """
+    for label, metrics in (("current", current), ("baseline", baseline)):
+        if not isinstance(metrics, dict) or not isinstance(metrics.get("slices"), dict):
+            raise FixtureError(
+                f"slice drift: {label} metrics must carry a 'slices' mapping"
+            )
+    cur = current["slices"]
+    base = baseline["slices"]
+    per_slice: dict[str, dict[str, Any]] = {}
+    for name in sorted(set(cur) | set(base)):
+        cur_entry = cur.get(name)
+        base_entry = base.get(name)
+        per_slice[name] = {
+            "current_pass_rate": cur_entry["pass_rate"] if cur_entry else None,
+            "baseline_pass_rate": base_entry["pass_rate"] if base_entry else None,
+            "pass_rate_delta": (
+                round(cur_entry["pass_rate"] - base_entry["pass_rate"], 6)
+                if cur_entry and base_entry
+                else None
+            ),
+            "current_n": cur_entry["n"] if cur_entry else None,
+            "baseline_n": base_entry["n"] if base_entry else None,
+            "n_delta": (
+                cur_entry["n"] - base_entry["n"] if cur_entry and base_entry else None
+            ),
+        }
+    return {
+        "per_slice": per_slice,
+        "added_slices": sorted(set(cur) - set(base)),
+        "removed_slices": sorted(set(base) - set(cur)),
+    }
 
 
 def _report_case_map(report: Any, where: str) -> dict[str, dict[str, Any]]:
@@ -688,15 +981,17 @@ def summarize_runs(
         kind = first.get("kind")
         critical = bool(first.get("critical", False))
         weight = float(first.get("weight", 1))
+        tags = case_tags(first)
         for index, case_map in enumerate(maps[1:], start=2):
             other = case_map[case_id]
             if (
                 other.get("kind") != kind
                 or bool(other.get("critical", False)) != critical
                 or float(other.get("weight", 1)) != weight
+                or case_tags(other) != tags
             ):
                 raise FixtureError(
-                    f"summarize_runs: case {case_id!r} kind/critical/weight differs in run {index}"
+                    f"summarize_runs: case {case_id!r} kind/critical/weight/tags differs in run {index}"
                 )
         passes = sum(1 for case_map in maps if case_map[case_id]["passed"])
         low, high = wilson_interval(passes, runs, z)
@@ -714,6 +1009,7 @@ def summarize_runs(
                 "kind": kind,
                 "critical": critical,
                 "weight": weight,
+                "tags": tags,
                 "passes": passes,
                 "runs": runs,
                 "pass_rate": round(passes / runs, 6),
@@ -744,6 +1040,21 @@ def summarize_runs(
         ),
         "unstable": unstable,
         "stable_fail": stable_fail,
+        # Pooled slice aggregation: each case contributes its passes
+        # over all runs to every slice it is tagged into, so a slice
+        # sample size counts case-runs, not distinct cases.
+        "slices": _slice_metrics_from_entries(
+            [
+                (
+                    case["id"],
+                    case["tags"] if case["tags"] else [UNTAGGED_SLICE],
+                    case["passes"],
+                    case["runs"],
+                )
+                for case in cases
+            ],
+            z,
+        ),
         "per_run": [
             {
                 "score": report.get("score"),
@@ -811,6 +1122,9 @@ def paired_comparison(
         "inconclusive": inconclusive,
         "added": sorted(set(cur) - set(base)),
         "removed": sorted(set(base) - set(cur)),
+        "slice_drift": compare_slice_metrics(
+            _stats_slice_metrics(current), _stats_slice_metrics(baseline)
+        ),
     }
 
 
@@ -835,33 +1149,45 @@ def evaluate_statistical_gate(
     critical_lower: float = DEFAULT_CRITICAL_LOWER,
     suite_lower: float = DEFAULT_SUITE_LOWER,
     paired: dict[str, Any] | None = None,
+    min_slice_pass_rate: float = DEFAULT_MIN_SLICE_PASS_RATE,
+    min_slice_samples: int = DEFAULT_MIN_SLICE_SAMPLES,
 ) -> dict[str, Any]:
     """Gate a multi-run summary.
 
     With one run the gate degenerates to the legacy single-run gate
-    (score threshold, critical failures, budgets) so existing CI
-    behavior is unchanged; the returned dict declares
-    ``single_run: true``. With two or more runs, critical cases must
-    clear ``critical_lower`` on their Wilson lower bound, the
-    non-critical weighted lower bound must clear ``suite_lower``,
-    every run's budget caps still apply, and paired regressions
-    against a baseline fail by name. Threshold comparisons are
-    inclusive: a lower bound exactly at the threshold passes.
+    (score threshold, critical failures, budgets, worst-slice gate);
+    the returned dict declares ``single_run: true``. With two or
+    more runs, critical cases must clear ``critical_lower`` on
+    their Wilson lower bound, the non-critical weighted lower
+    bound must clear ``suite_lower``, every run's budget caps
+    still apply, paired regressions against a baseline fail by
+    name, and the worst-slice gate judges the pooled per-slice pass
+    rates. Threshold comparisons are inclusive: a bound exactly at
+    the threshold passes.
     """
     critical_lower = _validate_lower_threshold("critical_lower", critical_lower)
     suite_lower = _validate_lower_threshold("suite_lower", suite_lower)
+    _validate_slice_thresholds(min_slice_pass_rate, min_slice_samples)
     if stats.get("single_run"):
         if not run_reports or len(run_reports) != 1:
             raise FixtureError(
                 "statistical gate: single-run statistics require the one run report"
             )
-        legacy = evaluate_gate(run_reports[0], min_score=min_score)
+        legacy = evaluate_gate(
+            run_reports[0],
+            min_score=min_score,
+            min_slice_pass_rate=min_slice_pass_rate,
+            min_slice_samples=min_slice_samples,
+        )
         reasons = list(legacy["reasons"]) + _paired_reasons(paired)
         return {
             "passed": not reasons,
             "min_score": min_score,
             "critical_lower": critical_lower,
             "suite_lower": suite_lower,
+            "min_slice_pass_rate": legacy["min_slice_pass_rate"],
+            "min_slice_samples": legacy["min_slice_samples"],
+            "slice_gate": legacy["slice_gate"],
             "single_run": True,
             "reasons": reasons,
         }
@@ -892,11 +1218,20 @@ def evaluate_statistical_gate(
         for reason in _budget_reasons(report):
             reasons.append(f"run {index}: {reason}")
     reasons.extend(_paired_reasons(paired))
+    slice_gate = evaluate_slice_gate(
+        _stats_slice_metrics(stats),
+        min_pass_rate=min_slice_pass_rate,
+        min_samples=min_slice_samples,
+    )
+    reasons.extend(slice_gate["reasons"])
     return {
         "passed": not reasons,
         "min_score": min_score,
         "critical_lower": critical_lower,
         "suite_lower": suite_lower,
+        "min_slice_pass_rate": slice_gate["min_pass_rate"],
+        "min_slice_samples": slice_gate["min_samples"],
+        "slice_gate": slice_gate,
         "single_run": False,
         "reasons": reasons,
     }
@@ -912,6 +1247,8 @@ def run_multi_evals(
     suite_lower: float = DEFAULT_SUITE_LOWER,
     baseline_stats: dict[str, Any] | None = None,
     z: float = WILSON_Z_95,
+    min_slice_pass_rate: float = DEFAULT_MIN_SLICE_PASS_RATE,
+    min_slice_samples: int = DEFAULT_MIN_SLICE_SAMPLES,
 ) -> dict[str, Any]:
     """Run the suite once per dataset and gate on pooled statistics.
 
@@ -941,6 +1278,8 @@ def run_multi_evals(
         critical_lower=critical_lower,
         suite_lower=suite_lower,
         paired=paired,
+        min_slice_pass_rate=min_slice_pass_rate,
+        min_slice_samples=min_slice_samples,
     )
     return {"statistics": stats, "gate": gate, "paired": paired, "runs": reports}
 
@@ -1296,6 +1635,65 @@ def render_calibration_markdown(
     return "\n".join(lines)
 
 
+def render_slice_markdown(
+    slice_metrics: dict[str, Any],
+    slice_gate: dict[str, Any] | None = None,
+    drift: dict[str, Any] | None = None,
+) -> str:
+    lines = ["## Slice metrics", ""]
+    lines.append(
+        "Slices are author-labelled case tags, not automatic clusters; "
+        "untagged cases form the `untagged` slice. A case with several "
+        "tags counts toward each of its slices."
+    )
+    if slice_metrics.get("worst_slice") is not None:
+        worst = slice_metrics["slices"][slice_metrics["worst_slice"]]
+        lines.append(
+            f"- Worst slice: {slice_metrics['worst_slice']!r} "
+            f"(pass rate {worst['pass_rate']}, {worst['passed']}/{worst['n']})"
+        )
+    if slice_gate is not None:
+        verdict = "PASS" if slice_gate["passed"] else "FAIL"
+        lines.append(
+            f"- Worst-slice gate (pass rate >= {slice_gate['min_pass_rate']} "
+            f"for slices with >= {slice_gate['min_samples']} samples): **{verdict}**"
+        )
+        for reason in slice_gate["reasons"]:
+            lines.append(f"  - {reason}")
+        for entry in slice_gate["insufficient"]:
+            lines.append(
+                f"  - slice {entry['slice']!r} not adjudicated: "
+                f"{entry['n']} sample(s) below minimum {slice_gate['min_samples']} "
+                f"(pass rate {entry['pass_rate']})"
+            )
+    lines += [
+        "",
+        "| Slice | Passed | Pass rate | Wilson interval | Cases |",
+        "|---|---|---|---|---|",
+    ]
+    for name in sorted(slice_metrics["slices"]):
+        entry = slice_metrics["slices"][name]
+        lines.append(
+            f"| {name} | {entry['passed']}/{entry['n']} | {entry['pass_rate']} "
+            f"| [{entry['wilson_low']}, {entry['wilson_high']}] "
+            f"| {', '.join(entry['case_ids'])} |"
+        )
+    if drift is not None:
+        lines += ["", "### Slice drift vs baseline", ""]
+        for name in sorted(drift["per_slice"]):
+            entry = drift["per_slice"][name]
+            lines.append(
+                f"- {name!r}: pass rate {entry['baseline_pass_rate']} -> "
+                f"{entry['current_pass_rate']} (delta {entry['pass_rate_delta']}, "
+                f"n {entry['baseline_n']} -> {entry['current_n']})"
+            )
+        if drift["added_slices"]:
+            lines.append(f"- Added slices: {', '.join(drift['added_slices'])}")
+        if drift["removed_slices"]:
+            lines.append(f"- Removed slices: {', '.join(drift['removed_slices'])}")
+    return "\n".join(lines)
+
+
 def render_statistics_markdown(
     stats: dict[str, Any],
     gate: dict[str, Any] | None = None,
@@ -1345,7 +1743,17 @@ def render_statistics_markdown(
                     f"({entry['baseline_pass_rate']} -> {entry['current_pass_rate']}, "
                     f"delta {entry['pass_rate_delta']})"
                 )
+    slice_drift = paired.get("slice_drift") if paired is not None else None
     lines += [
+        "",
+        render_slice_markdown(
+            _stats_slice_metrics(stats),
+            gate.get("slice_gate") if gate is not None else None,
+            slice_drift,
+        ),
+        "",
+        "Pooled slice sample sizes count case-runs across the pooled "
+        "runs, not distinct cases.",
         "",
         "Wilson intervals quantify sampling uncertainty over the observed "
         "runs only; they do not prove the model's true pass probability.",
@@ -1409,6 +1817,14 @@ def render_markdown(
             mark += " (critical)"
         detail = r["detail"].replace("|", "\\|")
         lines.append(f"| {r['id']} | {r['kind']} | {mark} | {detail} |")
+    lines += [
+        "",
+        render_slice_markdown(
+            _report_slice_metrics(report),
+            gate.get("slice_gate") if gate is not None else None,
+            diff.get("slice_drift") if diff is not None else None,
+        ),
+    ]
     budgets = report.get("budgets") or {}
     lines += ["", "## Budgets", ""]
     p95 = budgets.get("p95_latency_ms")
@@ -1511,6 +1927,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite-lower", type=float, default=DEFAULT_SUITE_LOWER)
     parser.add_argument("--wilson-z", type=float, default=WILSON_Z_95)
     parser.add_argument(
+        "--min-slice-pass-rate",
+        type=float,
+        default=DEFAULT_MIN_SLICE_PASS_RATE,
+        help="Worst-slice gate: minimum pass rate for an adjudicated slice",
+    )
+    parser.add_argument(
+        "--min-slice-samples",
+        type=int,
+        default=DEFAULT_MIN_SLICE_SAMPLES,
+        help="Worst-slice gate: slices below this sample size are reported, not adjudicated",
+    )
+    parser.add_argument(
         "--calibration",
         default=None,
         help="LLM-as-judge calibration dataset JSON path (recorded verdicts vs human labels)",
@@ -1535,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
     calibration_gate = None
     calibration_drift = None
     try:
+        _validate_slice_thresholds(args.min_slice_pass_rate, args.min_slice_samples)
         if args.calibration is not None:
             calibration = compute_calibration(
                 json.loads(Path(args.calibration).read_text(encoding="utf-8"))
@@ -1559,6 +1988,8 @@ def main(argv: list[str] | None = None) -> int:
                 "calibration": calibration,
                 "calibration_gate": calibration_gate,
                 "calibration_drift": calibration_drift,
+                "slices": None,
+                "slice_gate": None,
             }
             if args.json_out:
                 Path(args.json_out).write_text(
@@ -1613,11 +2044,15 @@ def main(argv: list[str] | None = None) -> int:
                 suite_lower=args.suite_lower,
                 baseline_stats=baseline_stats,
                 z=args.wilson_z,
+                min_slice_pass_rate=args.min_slice_pass_rate,
+                min_slice_samples=args.min_slice_samples,
             )
             payload = {
                 "statistics": result["statistics"],
                 "gate": result["gate"],
                 "paired": result["paired"],
+                "slices": result["statistics"]["slices"],
+                "slice_gate": result["gate"]["slice_gate"],
                 "runs": result["runs"],
                 "calibration": calibration,
                 "calibration_gate": calibration_gate,
@@ -1648,19 +2083,28 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, json.JSONDecodeError, FixtureError) as exc:
         print(f"eval harness: malformed input: {exc}", file=sys.stderr)
         return 2
-    gate = evaluate_gate(report, min_score=args.min_score)
+    gate = evaluate_gate(
+        report,
+        min_score=args.min_score,
+        min_slice_pass_rate=args.min_slice_pass_rate,
+        min_slice_samples=args.min_slice_samples,
+    )
     diff = None
     if args.baseline:
         try:
             baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+            if isinstance(baseline, dict) and isinstance(baseline.get("report"), dict):
+                baseline = baseline["report"]
             diff = diff_reports(report, baseline)
-        except (OSError, json.JSONDecodeError, KeyError) as exc:
+        except (OSError, json.JSONDecodeError, KeyError, FixtureError) as exc:
             print(f"eval harness: malformed baseline: {exc}", file=sys.stderr)
             return 2
     payload = {
         "report": report,
         "gate": gate,
         "diff": diff,
+        "slices": report["slices"],
+        "slice_gate": gate["slice_gate"],
         "calibration": calibration,
         "calibration_gate": calibration_gate,
         "calibration_drift": calibration_drift,
