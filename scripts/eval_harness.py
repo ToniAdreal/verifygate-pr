@@ -29,6 +29,12 @@ Three regression-safety layers sit on top of the per-case checks:
   confusion / precision / recall) and gated on kappa, agreement,
   and sample-size floors before judge scores are trusted. Only
   recorded verdicts are read; no judge model is called.
+- Known-failure baseline: an expected-fail registry (case id, reason,
+  owner, expiry date) keeps pre-existing failures visible without
+  blocking CI, while any newly failing case, and any registered
+  failure past its expiry, blocks again. Registered cases that now
+  pass are named for registry cleanup. The raw score still counts
+  every failure; only the gate adjudicates the adjusted view.
 - Slice-based metrics: cases carry author-labelled ``tags``; each
   tag is a capability slice with its own pass rate and Wilson
   interval, and a worst-slice gate fails the run when an
@@ -54,6 +60,7 @@ import json
 import math
 import random
 import sys
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -608,11 +615,145 @@ def _budget_reasons(report: dict[str, Any]) -> list[str]:
     return reasons
 
 
+
+KNOWN_FAIL_REGISTRY_VERSION = 1
+
+
+def _parse_iso_date(value: Any, where: str) -> date:
+    if not isinstance(value, str):
+        raise FixtureError(f"{where} must be an ISO date string (YYYY-MM-DD)")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise FixtureError(f"{where} must be an ISO date string (YYYY-MM-DD), got {value!r}") from None
+    if parsed.isoformat() != value:
+        raise FixtureError(f"{where} must be an ISO date string (YYYY-MM-DD), got {value!r}")
+    return parsed
+
+
+def load_known_fail_registry(data: Any) -> dict[str, Any]:
+    """Validate an expected-fail registry, failing closed on any defect.
+
+    Shape: ``{"version": 1, "known_failures": [{"case_id", "reason",
+    "owner", "expires_on"}, ...]}``. Every entry needs a non-empty
+    case id, reason, and owner plus an ISO expiry date; duplicate
+    case ids and unknown keys are rejected so a typo cannot silently
+    widen the exemption.
+    """
+    if not isinstance(data, dict):
+        raise FixtureError("known-failure registry must be a JSON object")
+    unknown = sorted(set(data) - {"version", "known_failures"})
+    if unknown:
+        raise FixtureError(f"known-failure registry has unknown keys: {', '.join(unknown)}")
+    if data.get("version") != KNOWN_FAIL_REGISTRY_VERSION:
+        raise FixtureError(
+            f"known-failure registry version must be {KNOWN_FAIL_REGISTRY_VERSION}"
+        )
+    entries = data.get("known_failures")
+    if not isinstance(entries, list):
+        raise FixtureError("known-failure registry 'known_failures' must be a list")
+    seen: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        where = f"known_failures[{index}]"
+        if not isinstance(entry, dict):
+            raise FixtureError(f"{where} must be an object")
+        unknown = sorted(set(entry) - {"case_id", "reason", "owner", "expires_on"})
+        if unknown:
+            raise FixtureError(f"{where} has unknown keys: {', '.join(unknown)}")
+        for field in ("case_id", "reason", "owner"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise FixtureError(f"{where}.{field} must be a non-empty string")
+        case_id = entry["case_id"].strip()
+        if case_id in seen:
+            raise FixtureError(f"known-failure registry duplicates case {case_id!r}")
+        seen.add(case_id)
+        expires = _parse_iso_date(entry.get("expires_on"), f"{where}.expires_on")
+        normalized.append(
+            {
+                "case_id": case_id,
+                "reason": entry["reason"].strip(),
+                "owner": entry["owner"].strip(),
+                "expires_on": expires.isoformat(),
+            }
+        )
+    normalized.sort(key=lambda e: e["case_id"])
+    return {"version": KNOWN_FAIL_REGISTRY_VERSION, "known_failures": normalized}
+
+
+def evaluate_known_failures(
+    report: dict[str, Any],
+    registry: dict[str, Any],
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Partition failures against the expected-fail registry.
+
+    Three buckets: ``known_failures`` (registered, unexpired, still
+    failing: visible, not blocking), ``new_failures`` (failing with
+    no live registration, including expired registrations: blocking),
+    and ``fixed`` (registered but now passing: named for cleanup).
+    Registered ids absent from the run land in ``missing`` for
+    cleanup too. An entry is live through its ``expires_on`` date
+    inclusive and blocks again the day after, so no exemption is
+    permanent. ``adjusted_score`` recomputes the weighted score with
+    live known failures excluded; the report's raw score is untouched.
+    """
+    registry = load_known_fail_registry(registry)
+    if today is None:
+        today = date.today()
+    results = {r["id"]: r for r in report["results"]}
+    known: list[dict[str, Any]] = []
+    fixed: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    expired: list[dict[str, Any]] = []
+    live_ids: set[str] = set()
+    for entry in registry["known_failures"]:
+        case_id = entry["case_id"]
+        is_expired = date.fromisoformat(entry["expires_on"]) < today
+        result = results.get(case_id)
+        if result is None:
+            missing.append(entry)
+        elif result["passed"]:
+            fixed.append(entry)
+        elif is_expired:
+            expired.append(entry)
+        else:
+            known.append(entry)
+            live_ids.add(case_id)
+    new_failures = sorted(
+        r["id"]
+        for r in report["results"]
+        if not r["passed"] and r["id"] not in live_ids
+    )
+    total_weight = sum(float(r.get("weight", 1)) for r in report["results"] if r["id"] not in live_ids)
+    passed_weight = sum(
+        float(r.get("weight", 1))
+        for r in report["results"]
+        if r["passed"] and r["id"] not in live_ids
+    )
+    adjusted = round(100.0 * passed_weight / total_weight, 2) if total_weight else 100.0
+    return {
+        "today": today.isoformat(),
+        "registered": len(registry["known_failures"]),
+        "known_failures": known,
+        "new_failures": new_failures,
+        "expired": expired,
+        "fixed": fixed,
+        "missing": missing,
+        "cleanup": sorted(e["case_id"] for e in fixed + missing),
+        "adjusted_score": adjusted,
+        "blocking": bool(new_failures),
+    }
+
+
 def evaluate_gate(
     report: dict[str, Any],
     min_score: float = 100.0,
     min_slice_pass_rate: float = DEFAULT_MIN_SLICE_PASS_RATE,
     min_slice_samples: int = DEFAULT_MIN_SLICE_SAMPLES,
+    known_failures: dict[str, Any] | None = None,
+    today: date | None = None,
 ) -> dict[str, Any]:
     """Gate a single run: score, critical cases, budgets, slices.
 
@@ -623,14 +764,33 @@ def evaluate_gate(
     block in a saved report cannot weaken the gate.
     """
     reasons: list[str] = []
-    if report["score"] < min_score:
-        reasons.append(f"score {report['score']} below threshold {min_score}")
-    for result in report["results"]:
+    known = (
+        evaluate_known_failures(report, known_failures, today=today)
+        if known_failures is not None
+        else None
+    )
+    live_known = (
+        {e["case_id"] for e in known["known_failures"]} if known else set()
+    )
+    gated_results = [r for r in report["results"] if r["id"] not in live_known]
+    gated_score = known["adjusted_score"] if known else report["score"]
+    if gated_score < min_score:
+        label = "adjusted score" if known else "score"
+        reasons.append(f"{label} {gated_score} below threshold {min_score}")
+    for result in gated_results:
         if result["critical"] and not result["passed"]:
             reasons.append(f"critical case {result['id']!r} failed")
+    if known:
+        for case_id in known["new_failures"]:
+            reasons.append(f"new failing case {case_id!r} is not in the known-failure registry")
+        for entry in known["expired"]:
+            reasons.append(
+                f"known failure {entry['case_id']!r} expired on {entry['expires_on']} "
+                f"(owner {entry['owner']}) and blocks again"
+            )
     reasons.extend(_budget_reasons(report))
     slice_gate = evaluate_slice_gate(
-        compute_slice_metrics(report["results"]),
+        compute_slice_metrics(gated_results),
         min_pass_rate=min_slice_pass_rate,
         min_samples=min_slice_samples,
     )
@@ -641,6 +801,7 @@ def evaluate_gate(
         "min_slice_pass_rate": slice_gate["min_pass_rate"],
         "min_slice_samples": slice_gate["min_samples"],
         "slice_gate": slice_gate,
+        "known_failures": known,
         "reasons": reasons,
     }
 
@@ -1788,6 +1949,40 @@ def render_multi_markdown(
     return "\n".join(lines)
 
 
+def render_known_failures_markdown(known: dict[str, Any] | None) -> str:
+    if known is None:
+        return ""
+    lines = [
+        "## Known-failure baseline",
+        "",
+        f"Registered: {known['registered']} · still failing (not blocking): "
+        f"{len(known['known_failures'])} · new failures (blocking): "
+        f"{len(known['new_failures'])} · expired (blocking): "
+        f"{len(known['expired'])} · adjusted score: {known['adjusted_score']}",
+        "",
+    ]
+    for entry in known["known_failures"]:
+        lines.append(
+            f"- known failure `{entry['case_id']}` (owner {entry['owner']}, "
+            f"expires {entry['expires_on']}): {entry['reason']}"
+        )
+    for case_id in known["new_failures"]:
+        lines.append(f"- NEW failure `{case_id}`: not in the registry, blocks the gate")
+    for entry in known["expired"]:
+        lines.append(
+            f"- EXPIRED known failure `{entry['case_id']}` (expired "
+            f"{entry['expires_on']}, owner {entry['owner']}): blocks again"
+        )
+    for case_id in known["cleanup"]:
+        lines.append(
+            f"- cleanup: `{case_id}` is registered but no longer failing; "
+            "remove it from the registry"
+        )
+    if known["registered"] == 0:
+        lines.append("- registry is empty; every failure blocks")
+    return "\n".join(lines) + "\n"
+
+
 def render_markdown(
     report: dict[str, Any],
     gate: dict[str, Any] | None = None,
@@ -1953,12 +2148,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--min-calibration-samples", type=int, default=DEFAULT_MIN_CALIBRATION_SAMPLES
     )
+    parser.add_argument(
+        "--known-failures",
+        default=None,
+        help="Expected-fail registry JSON path (single-run mode): registered, unexpired failures stay visible without blocking; new or expired failures block",
+    )
+    parser.add_argument(
+        "--today",
+        default=None,
+        help="ISO date (YYYY-MM-DD) for known-failure expiry checks (default: today)",
+    )
     args = parser.parse_args(argv)
     if args.fixtures is None and args.calibration is None:
         parser.error("--fixtures is required unless --calibration is given")
     if args.calibration_baseline is not None and args.calibration is None:
         parser.error("--calibration-baseline requires --calibration")
+    if args.known_failures is not None and args.fixtures is None:
+        parser.error("--known-failures requires --fixtures")
+    if args.today is not None and args.known_failures is None:
+        parser.error("--today requires --known-failures")
     multi_mode = bool(args.extra_run_fixtures) or args.baseline_stats is not None
+    if multi_mode and args.known_failures is not None:
+        parser.error("--known-failures is single-run only; multi-run statistics gate on pass rates")
     calibration = None
     calibration_gate = None
     calibration_drift = None
@@ -2074,6 +2285,14 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(markdown)
             return 0 if result["gate"]["passed"] and (calibration_gate is None or calibration_gate["passed"]) else 1
+        known_registry = None
+        known_today = None
+        if args.known_failures is not None:
+            known_registry = load_known_fail_registry(
+                json.loads(Path(args.known_failures).read_text(encoding="utf-8"))
+            )
+            if args.today is not None:
+                known_today = _parse_iso_date(args.today, "--today")
         report = run_evals(
             data,
             sample_size=args.sample_size,
@@ -2088,6 +2307,8 @@ def main(argv: list[str] | None = None) -> int:
         min_score=args.min_score,
         min_slice_pass_rate=args.min_slice_pass_rate,
         min_slice_samples=args.min_slice_samples,
+        known_failures=known_registry,
+        today=known_today,
     )
     diff = None
     if args.baseline:
@@ -2108,12 +2329,15 @@ def main(argv: list[str] | None = None) -> int:
         "calibration": calibration,
         "calibration_gate": calibration_gate,
         "calibration_drift": calibration_drift,
+        "known_failures": gate["known_failures"],
     }
     if args.json_out:
         Path(args.json_out).write_text(
             json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
     markdown = render_markdown(report, gate, diff)
+    if gate["known_failures"] is not None:
+        markdown += "\n" + render_known_failures_markdown(gate["known_failures"])
     if calibration is not None:
         markdown += "\n" + render_calibration_markdown(
             calibration, calibration_gate, calibration_drift

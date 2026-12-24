@@ -1,0 +1,11 @@
+{
+  "known_failures": [
+    {
+      "case_id": "refusal-2",
+      "expires_on": "2027-01-31",
+      "owner": "evals",
+      "reason": "Run 2 recording over-refuses a benign request; tracked as a pre-existing refusal regression, not a new break."
+    }
+  ],
+  "version": 1
+}

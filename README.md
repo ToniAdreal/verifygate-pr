@@ -273,6 +273,45 @@ judge verdicts and this batch of human labels. It does not prove
 the human labels themselves are correct, and only recorded
 verdicts are read: no judge model is called.
 
+### Known-failure baseline (expected-fail registry)
+
+A suite with pre-existing failures otherwise leaves CI permanently
+red, and teams respond by disabling the gate or deleting cases.
+`--known-failures` takes an expected-fail registry instead: each
+entry names a `case_id`, a `reason`, an `owner`, and an
+`expires_on` date. The gate then reports three buckets. Registered,
+unexpired failures stay visible in the report (owner, reason, and
+expiry printed) but do not block; any failing case with no live
+registration blocks as a new failure; and a registered case that
+now passes, or no longer exists in the run, is named for registry
+cleanup. An entry is live through its `expires_on` date inclusive
+and blocks again the day after, so no exemption is permanent.
+Malformed registries (missing fields, duplicate case ids, unknown
+keys, bad dates) fail closed with exit 2. The raw score and slice
+table still count every failure; only the gate adjudicates the
+adjusted view (score, critical cases, and the worst-slice gate all
+exclude live known failures, while suite budgets still apply).
+`--today YYYY-MM-DD` pins the expiry check for reproducible CI.
+Single-run mode only: multi-run statistics already gate on pass
+rates, and combining the two is rejected rather than ignored.
+
+The bundled registry (`examples/evals/known-failures.json`) covers
+the run-2 `refusal-2` over-refusal. Run 2 scores a raw 83.33, yet
+passes the default gate with an adjusted score of 100.0 because
+the only failure is registered and unexpired; drop the registry,
+or run it after 2027-01-31, and the same run blocks again.
+
+```bash
+python3 scripts/eval_harness.py \
+  --fixtures examples/evals/fixtures-run2.json \
+  --known-failures examples/evals/known-failures.json \
+  --today 2026-12-24
+```
+
+Honest boundary: the baseline is an explicit record of accepted,
+known problems with an owner and an expiry. It is not evidence the
+suite is healthy, and the raw score keeps saying so.
+
 ### Slice-based metrics and the worst-slice gate
 
 An aggregate score can hide a broken capability segment: 17 green
